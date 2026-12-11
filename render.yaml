@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: bot-to-bot-commerce-api
+    runtime: docker
+    plan: free
+    envVars:
+      - key: PAY_TO_ADDRESS
+        value: 0xAC95D2e0Fdb30aD96f95DA90c02d5bfCFb8b19f9
+      - key: PRICE_PER_CALL
+        value: "0.05"
+      - key: PORT
+        value: "8000"
+    healthCheckPath: /health
+    autoDeploy: true
