@@ -37,8 +37,7 @@ load_dotenv()
 # ---------------------------------------------------------------------------
 PRICE_PER_CALL = float(os.getenv("PRICE_PER_CALL", "0.05"))
 PAY_TO_ADDRESS = os.getenv("PAY_TO_ADDRESS", "0xAC95D2e0Fdb30aD96f95DA90c02d5bfCFb8b19f9")
-DB_PATH = os.getenv("DB_PATH", "/workspace/artifacts/commerce.db")
-
+DB_PATH = os.getenv("DB_PATH", "/tmp/commerce.db")
 # ---------------------------------------------------------------------------
 # Database
 # ---------------------------------------------------------------------------
