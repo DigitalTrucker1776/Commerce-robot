@@ -125,7 +125,7 @@ def build_payment_required() -> dict:
     return {
         "x402Version": 2,
         "resource": {
-            "url": "/v1/valuate",
+            "url": "https://bot-to-bot-commerce-api-production-2b9d40ce.up.railway.app/v1/valuate",
             "description": "Product valuation",
             "mimeType": "application/json"
         },
@@ -135,7 +135,7 @@ def build_payment_required() -> dict:
                 "network": "eip155:8453",
                 "amount": str(atomic),
                 "maxTimeoutSeconds": 60,
-                "payTo": PAY_TO_ADDRESS,
+                "payTo": "0xAC95D2e0Fdb30aD96f95DA90c02d5bfCFb8b19f9",
                 "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
                 "extra": {"name": "USD Coin", "version": "2"}
             }
