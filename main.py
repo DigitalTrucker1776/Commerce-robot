@@ -128,13 +128,30 @@ def build_payment_required() -> dict:
             {
                 "scheme": "exact",
                 "network": "eip155:8453",
-                "maxAmountRequired": str(atomic),
-                "resource": {"url": "/"},
+                "amount": str(atomic),
+                "resource": {
+                    "url": "/v1/valuate",
+                    "description": "Product valuation",
+                    "mimeType": "application/json"
+                },
                 "payTo": PAY_TO_ADDRESS,
                 "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
                 "extra": {"name": "USD Coin", "version": "2"}
             }
-        ]
+        ],
+        "extensions": {
+            "bazaar": {
+                "info": {
+                    "input": {
+                        "type": "http",
+                        "method": "POST"
+                    },
+                    "output": {
+                        "type": "json"
+                    }
+                }
+            }
+        }
     }
 
 # ---------------------------------------------------------------------------
@@ -158,7 +175,7 @@ async def payment_middleware(request: Request, call_next):
         encoded = base64.b64encode(json.dumps(payment_req).encode()).decode()
         return JSONResponse(
             status_code=402,
-            content={"error": "Payment Required", "price_usd": PRICE_PER_CALL, "payTo": PAY_TO_ADDRESS},
+            content=payment_req,
             headers={"payment-required": encoded}
         )
     return await call_next(request)
@@ -195,7 +212,7 @@ async def x402_discovery():
                 "network": "eip155:8453",
                 "payTo": PAY_TO_ADDRESS,
                 "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-                "maxAmountRequired": str(int(PRICE_PER_CALL * 1_000_000)),
+                "amount": str(int(PRICE_PER_CALL * 1_000_000)),
                 "extra": {"name": "USD Coin", "version": "2"}
             }
         ],
