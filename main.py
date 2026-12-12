@@ -23,7 +23,6 @@ import base64
 import sqlite3
 from typing import Optional, Dict, Any
 from datetime import datetime
-from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
@@ -38,6 +37,7 @@ load_dotenv()
 PRICE_PER_CALL = float(os.getenv("PRICE_PER_CALL", "0.05"))
 PAY_TO_ADDRESS = os.getenv("PAY_TO_ADDRESS", "0xAC95D2e0Fdb30aD96f95DA90c02d5bfCFb8b19f9")
 DB_PATH = os.getenv("DB_PATH", "/tmp/commerce.db")
+
 # ---------------------------------------------------------------------------
 # Database
 # ---------------------------------------------------------------------------
@@ -72,22 +72,7 @@ def init_db():
 def get_db():
     return sqlite3.connect(DB_PATH)
 
-init_db()@app.middleware("http")
-async def payment_middleware(request: Request, call_next):
-    # Allow free endpoints
-    if request.url.path in ["/", "/health", "/llms.txt", "/agentic-instructions.md", "/.well-known/x402.json", "/docs", "/openapi.json"]:
-        return await call_next(request)
-
-    payment_signature = request.headers.get("payment-signature") or request.headers.get("X-PAYMENT")
-    if not payment_signature:
-        payment_req = build_payment_required()
-        encoded = base64.b64encode(json.dumps(payment_req).encode()).decode()
-        return JSONResponse(
-            status_code=402,
-            content={"error": "Payment Required", "price_usd": PRICE_PER_CALL, "payTo": PAY_TO_ADDRESS},
-            headers={"payment-required": encoded}
-        )
-    return await call_next(request)
+init_db()
 
 # ---------------------------------------------------------------------------
 # Models
@@ -133,7 +118,7 @@ class QuoteResponse(BaseModel):
     accept_by: str
 
 # ---------------------------------------------------------------------------
-# Payment gate (x402-style)
+# Payment helpers
 # ---------------------------------------------------------------------------
 def build_payment_required() -> dict:
     atomic = int(PRICE_PER_CALL * 1_000_000)
@@ -152,35 +137,6 @@ def build_payment_required() -> dict:
         ]
     }
 
-async def require_payment(request: Request, endpoint: str = ""):
-    """Returns None if paid (or demo mode), else 402 response.
-    Demo mode: always allows if no strict enforcement needed.
-    """
-    payment_signature = request.headers.get("payment-signature") or request.headers.get("X-PAYMENT")
-    paid = bool(payment_signature)
-
-    # Log usage
-    try:
-        conn = get_db()
-        conn.execute(
-            "INSERT INTO usage (endpoint, timestamp, paid, amount_usd) VALUES (?, ?, ?, ?)",
-            (endpoint, datetime.utcnow().isoformat(), 1 if paid else 0, PRICE_PER_CALL if paid else 0)
-        )
-        conn.commit()
-        conn.close()
-    except Exception:
-        pass
-
-    if not payment_signature:
-        payment_req = build_payment_required()
-        encoded = base64.b64encode(json.dumps(payment_req).encode()).decode()
-        return JSONResponse(
-            status_code=402,
-            content={"error": "Payment Required", "price_usd": PRICE_PER_CALL},
-            headers={"payment-required": encoded}
-        )
-    return None
-
 # ---------------------------------------------------------------------------
 # App
 # ---------------------------------------------------------------------------
@@ -189,10 +145,11 @@ app = FastAPI(
     description="API for agent-to-agent sales: valuations, listings, quotes. Paid via x402 USDC on Base.",
     version="1.1.0",
 )
+
 @app.middleware("http")
 async def payment_middleware(request: Request, call_next):
-    # Allow free endpoints
-    if request.url.path in ["/", "/health", "/llms.txt", "/agentic-instructions.md", "/.well-known/x402.json", "/docs", "/openapi.json"]:
+    free_paths = ["/", "/health", "/llms.txt", "/agentic-instructions.md", "/.well-known/x402.json", "/docs", "/openapi.json", "/redoc"]
+    if request.url.path in free_paths:
         return await call_next(request)
 
     payment_signature = request.headers.get("payment-signature") or request.headers.get("X-PAYMENT")
@@ -205,6 +162,7 @@ async def payment_middleware(request: Request, call_next):
             headers={"payment-required": encoded}
         )
     return await call_next(request)
+
 @app.get("/")
 async def root():
     return {
@@ -296,10 +254,6 @@ POST /v1/valuate with payment-signature header.
 
 @app.post("/v1/valuate", response_model=ProductValuationResponse)
 async def valuate(req: ProductValuationRequest, request: Request):
-    payment_check = await require_payment(request, "/v1/valuate")
-    if payment_check:
-        return payment_check
-
     base = 29.99
     if req.brand:
         base *= 1.4
@@ -321,10 +275,6 @@ async def valuate(req: ProductValuationRequest, request: Request):
 
 @app.post("/v1/generate-listing")
 async def generate_listing(req: ProductValuationRequest, request: Request):
-    payment_check = await require_payment(request, "/v1/generate-listing")
-    if payment_check:
-        return payment_check
-
     title = f"Premium {req.name}" if req.brand else req.name
     description = (
         f"High-quality {req.name}. {req.description}\n\n"
@@ -341,10 +291,6 @@ async def generate_listing(req: ProductValuationRequest, request: Request):
 
 @app.post("/v1/quote", response_model=QuoteResponse)
 async def get_quote(req: QuoteRequest, request: Request):
-    payment_check = await require_payment(request, "/v1/quote")
-    if payment_check:
-        return payment_check
-
     base_price = 39.99 * req.quantity
     discount = 0.0
     if req.quantity >= 10:
@@ -363,10 +309,6 @@ async def get_quote(req: QuoteRequest, request: Request):
 
 @app.post("/v1/listings", response_model=ListingResponse)
 async def create_listing(req: ListingRequest, request: Request):
-    payment_check = await require_payment(request, "/v1/listings")
-    if payment_check:
-        return payment_check
-
     listing_id = f"lst_{int(datetime.utcnow().timestamp())}"
     conn = get_db()
     conn.execute(
