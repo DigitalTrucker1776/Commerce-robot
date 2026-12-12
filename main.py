@@ -72,7 +72,22 @@ def init_db():
 def get_db():
     return sqlite3.connect(DB_PATH)
 
-init_db()
+init_db()@app.middleware("http")
+async def payment_middleware(request: Request, call_next):
+    # Allow free endpoints
+    if request.url.path in ["/", "/health", "/llms.txt", "/agentic-instructions.md", "/.well-known/x402.json", "/docs", "/openapi.json"]:
+        return await call_next(request)
+
+    payment_signature = request.headers.get("payment-signature") or request.headers.get("X-PAYMENT")
+    if not payment_signature:
+        payment_req = build_payment_required()
+        encoded = base64.b64encode(json.dumps(payment_req).encode()).decode()
+        return JSONResponse(
+            status_code=402,
+            content={"error": "Payment Required", "price_usd": PRICE_PER_CALL, "payTo": PAY_TO_ADDRESS},
+            headers={"payment-required": encoded}
+        )
+    return await call_next(request)
 
 # ---------------------------------------------------------------------------
 # Models
