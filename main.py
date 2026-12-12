@@ -124,16 +124,17 @@ def build_payment_required() -> dict:
     atomic = int(PRICE_PER_CALL * 1_000_000)
     return {
         "x402Version": 2,
+        "resource": {
+            "url": "/v1/valuate",
+            "description": "Product valuation",
+            "mimeType": "application/json"
+        },
         "accepts": [
             {
                 "scheme": "exact",
                 "network": "eip155:8453",
                 "amount": str(atomic),
-                "resource": {
-                    "url": "/v1/valuate",
-                    "description": "Product valuation",
-                    "mimeType": "application/json"
-                },
+                "maxTimeoutSeconds": 60,
                 "payTo": PAY_TO_ADDRESS,
                 "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
                 "extra": {"name": "USD Coin", "version": "2"}
@@ -147,7 +148,24 @@ def build_payment_required() -> dict:
                         "method": "POST"
                     },
                     "output": {
-                        "type": "json"
+                        "type": "json",
+                        "example": {
+                            "estimated_price_usd": 49.99,
+                            "price_range": {"low": 37.49, "high": 67.49},
+                            "confidence": 0.72,
+                            "reasoning": "Heuristic valuation",
+                            "suggested_listing_title": "Example Product"
+                        }
+                    }
+                },
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "estimated_price_usd": {"type": "number"},
+                        "price_range": {"type": "object"},
+                        "confidence": {"type": "number"},
+                        "reasoning": {"type": "string"},
+                        "suggested_listing_title": {"type": "string"}
                     }
                 }
             }
@@ -204,24 +222,7 @@ async def root():
 
 @app.get("/.well-known/x402.json")
 async def x402_discovery():
-    return {
-        "x402Version": 2,
-        "accepts": [
-            {
-                "scheme": "exact",
-                "network": "eip155:8453",
-                "payTo": PAY_TO_ADDRESS,
-                "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-                "amount": str(int(PRICE_PER_CALL * 1_000_000)),
-                "extra": {"name": "USD Coin", "version": "2"}
-            }
-        ],
-        "resources": {
-            "/v1/valuate": {"description": "Product valuation"},
-            "/v1/quote": {"description": "Get a quote"},
-            "/v1/generate-listing": {"description": "Generate listing text"}
-        }
-    }
+    return build_payment_required()
 
 @app.get("/health")
 async def health():
