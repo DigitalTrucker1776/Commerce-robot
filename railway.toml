@@ -3,8 +3,17 @@ builder = "DOCKERFILE"
 dockerfilePath = "Dockerfile"
 
 [deploy]
-startCommand = "uvicorn main:app --host 0.0.0.0 --port $PORT"
 healthcheckPath = "/health"
 healthcheckTimeout = 30
 restartPolicyType = "ON_FAILURE"
-restartPolicyMaxRetries = 3
+restartPolicyMaxRetries = 5
+
+# Required Railway setup:
+# 1. Attach a persistent Volume mounted at /data
+# 2. Set env vars:
+#    DEMO_MODE=false
+#    DB_PATH=/data/commerce.db
+#    PAY_TO_ADDRESS=0xAC95D2e0Fdb30aD96f95DA90c02d5bfCFb8b19f9
+#    X402_NETWORK=base
+#    X402_FACILITATOR_URL=<your-coinbase-cdp-mainnet-facilitator-url>
+#    ADMIN_API_KEY=<strong-random-secret>
