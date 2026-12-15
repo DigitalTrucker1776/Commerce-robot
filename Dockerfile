@@ -3,7 +3,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 DB_PATH=/data/commerce.db
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY main.py valuation.py pricing_tools.py listing.py ./
+COPY main.py valuation.py pricing_tools.py listing.py risk.py mcp_server.py ./
 RUN useradd -m app && mkdir -p /data && chown app /data
 USER app
 # No VOLUME instruction: Railway rejects/ignores it; attach a Railway volume at /data instead.

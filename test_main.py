@@ -555,3 +555,154 @@ def test_caip2_network_env_accepted(tmp_path, monkeypatch):
     monkeypatch.setenv("X402_NETWORK", "eip155:8453")
     s = Settings.from_env(db_path=str(tmp_path / "x.db"))
     assert s.network == "base" and s.network_v2 == "eip155:8453"
+
+
+
+# ------------------------------------------------------------ verify-listing
+SCAM = next(e.example for e in ENDPOINTS if e.path == "/v1/verify-listing")
+
+
+def test_verify_listing_priced_and_gated(tmp_path):
+    ep = next(e for e in ENDPOINTS if e.path == "/v1/verify-listing")
+    assert ep.price_micro == 15_000 and ep.price_usdc == "0.015"
+    with make_client(tmp_path, demo_mode=False) as c:
+        r = c.post("/v1/verify-listing", json=SCAM)
+        assert r.status_code == 402
+        a = b64d(r.headers["PAYMENT-REQUIRED"])["accepts"][0]
+        assert a["amount"] == "15000" and a["payTo"] == DEFAULT_PAY_TO and a["network"] == "eip155:8453"
+
+
+def test_verify_listing_flags_scam(client):
+    r = client.post("/v1/verify-listing", json=SCAM, headers=DEMO)
+    assert r.status_code == 200, r.text
+    j = r.json()
+    codes = {s["code"] for s in j["signals"]}
+    assert j["risk_level"] in ("high", "critical") and j["risk_score"] >= 75 and j["verdict"] in ("suspicious", "likely_scam")
+    assert {"price_far_below_market", "gift_card_payment", "off_platform_contact", "brand_new_seller_account"} <= codes
+    assert j["price_analysis"]["price_to_market_ratio"] == pytest.approx(220 / 900, abs=1e-3)
+    assert j["recommendations"] and "disclaimer" in j
+
+
+def test_verify_listing_clean_listing_is_low_risk(client):
+    body = {"title": "Sony WH-1000XM4 wireless headphones black", "category": "audio", "brand": "Sony", "condition": "good",
+            "price_usd": 160, "market_price_usd": 170, "photo_count": 8, "seller_account_age_days": 900, "seller_feedback_count": 250,
+            "seller_rating_pct": 99.6, "payment_methods": ["platform_checkout"],
+            "description": "Lightly used for a year, battery holds a full day, includes case and cable. Ships next business day via tracked mail."}
+    j = client.post("/v1/verify-listing", json=body, headers=DEMO).json()
+    assert j["risk_level"] == "low" and j["risk_score"] < 25 and j["verdict"] == "likely_ok"
+
+
+def test_verify_listing_estimates_market_and_validates(client):
+    body = {"title": "Rolex Submariner replica AAA quality", "category": "watches", "brand": "Rolex", "price_usd": 150,
+            "original_price_usd": 9000, "age_months": 24}
+    j = client.post("/v1/verify-listing", json=body, headers=DEMO).json()
+    assert j["price_analysis"]["source"].startswith("valuation_model") and j["price_analysis"]["estimated_market_usd"] > 150
+    assert "counterfeit_terms" in {s["code"] for s in j["signals"]}
+    assert client.post("/v1/verify-listing", json={"title": ""}, headers=DEMO).status_code == 422
+
+
+# ----------------------------------------------------------------------- MCP
+def rpc(c, method, params=None, mid=1):
+    msg = {"jsonrpc": "2.0", "id": mid, "method": method}
+    if params is not None:
+        msg["params"] = params
+    return c.post("/mcp", json=msg, headers={"Accept": "application/json, text/event-stream"})
+
+
+def test_mcp_initialize_and_list(tmp_path):
+    with make_client(tmp_path, demo_mode=False) as c:
+        r = rpc(c, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}})
+        assert r.status_code == 200
+        res = r.json()["result"]
+        assert res["protocolVersion"] == "2025-06-18" and "tools" in res["capabilities"] and res["serverInfo"]["name"]
+        assert rpc(c, "initialize", {"protocolVersion": "1999-01-01"}).json()["result"]["protocolVersion"] == "2025-11-25"
+        assert c.post("/mcp", json={"jsonrpc": "2.0", "method": "notifications/initialized"}).status_code == 202
+        assert rpc(c, "ping").json()["result"] == {}
+        tools = {t["name"]: t for t in rpc(c, "tools/list").json()["result"]["tools"]}
+        assert {"about", "pricing", "value_product", "verify_listing", "instant_quote", "generate_listing", "optimize_listing",
+                "competitor_price_check", "bulk_quote", "create_marketplace_offer", "place_marketplace_order"} == set(tools)
+        assert tools["verify_listing"]["inputSchema"]["type"] == "object" and "title" in tools["verify_listing"]["inputSchema"]["properties"]
+        assert tools["verify_listing"]["_meta"]["x402/price"]["amount"] == "15000"
+        assert rpc(c, "nope").json()["error"]["code"] == -32601
+        assert c.post("/mcp", content=b"{bad", headers={"content-type": "application/json"}).json()["error"]["code"] == -32700
+        assert c.get("/mcp").status_code == 405
+
+
+def test_mcp_free_tools(client):
+    r = rpc(client, "tools/call", {"name": "pricing", "arguments": {}}).json()["result"]
+    assert not r.get("isError") and {t["tool"] for t in r["structuredContent"]["tools"]} >= {"verify_listing", "value_product"}
+    a = rpc(client, "tools/call", {"name": "about", "arguments": {}}).json()["result"]["structuredContent"]
+    assert a["payment"]["payTo"] == DEFAULT_PAY_TO and a["links"]["mcp"].endswith("/mcp")
+
+
+@pytest.mark.parametrize("ep", ENDPOINTS, ids=lambda e: e.path)
+def test_mcp_unpaid_call_returns_payment_required(tmp_path, ep):
+    import mcp_server
+    name = mcp_server.TOOL_MAP[ep.path][0]
+    args = dict(ep.example)
+    if ep.path == "/v1/marketplace/orders":
+        args["offer_id"] = "off_x"
+    fac = FakeFacilitator()
+    with real_client(tmp_path, fac) as c:
+        res = rpc(c, "tools/call", {"name": name, "arguments": args}).json()["result"]
+        assert res["isError"] is True
+        pr = res["structuredContent"]
+        assert pr == json.loads(res["content"][0]["text"])
+        assert pr["x402Version"] == 2 and pr["resource"]["url"] == f"mcp://tool/{name}"
+        assert pr["accepts"][0] == {**V2_REQ, "amount": str(ep.price_micro)} and fac.calls == []
+
+
+def mcp_payment(amount="15000", **over):
+    acc = {**V2_REQ, "amount": amount, **over}
+    return {"x402Version": 2, "resource": {"url": "mcp://tool/verify_listing"}, "accepted": acc,
+            "payload": {"signature": "0x", "authorization": {"from": "0xRealPayer", "to": DEFAULT_PAY_TO, "value": amount}}}
+
+
+def test_mcp_paid_call_verifies_runs_and_settles(tmp_path):
+    fac = FakeFacilitator()
+    with real_client(tmp_path, fac) as c:
+        r = rpc(c, "tools/call", {"name": "verify_listing", "arguments": SCAM, "_meta": {"x402/payment": mcp_payment()}}).json()["result"]
+        assert not r.get("isError"), r
+        assert r["structuredContent"]["risk_level"] in ("high", "critical")
+        assert r["_meta"]["x402/payment-response"] == {"success": True, "transaction": "0xabc123", "network": "base", "payer": "0xRealPayer"}
+        assert fac.calls == [("verify", "15000"), ("settle", "15000")] and fac.versions == [2, 2]
+        s = c.get("/v1/stats").json()
+        assert s["real_revenue_usdc"] == pytest.approx(0.015)
+
+
+def test_mcp_payment_failures_not_charged(tmp_path):
+    fac = FakeFacilitator()
+    with real_client(tmp_path, fac) as c:  # wrong amount rejected before facilitator
+        r = rpc(c, "tools/call", {"name": "verify_listing", "arguments": SCAM, "_meta": {"x402/payment": mcp_payment(amount="1")}}).json()["result"]
+        assert r["isError"] and "amount" in r["structuredContent"]["error"] and fac.calls == []
+        # invalid args: not charged, no facilitator call
+        r = rpc(c, "tools/call", {"name": "verify_listing", "arguments": {"title": ""}, "_meta": {"x402/payment": mcp_payment()}}).json()["result"]
+        assert r["isError"] and "not charged" in r["structuredContent"]["error"] and fac.calls == []
+        # tool error after verify (unknown offer): not settled
+        p = mcp_payment(amount="10000")
+        r = rpc(c, "tools/call", {"name": "place_marketplace_order", "arguments": {"offer_id": "off_missing", "buyer_id": "b"},
+                                  "_meta": {"x402/payment": p}}).json()["result"]
+        assert r["isError"] and r["structuredContent"]["status"] == 404 and ("settle", "10000") not in fac.calls
+    with real_client(tmp_path, FakeFacilitator(valid=False)) as c:
+        r = rpc(c, "tools/call", {"name": "verify_listing", "arguments": SCAM, "_meta": {"x402/payment": mcp_payment()}}).json()["result"]
+        assert r["isError"] and r["structuredContent"]["error"] == "insufficient_funds"
+    with real_client(tmp_path, FakeFacilitator(settle_ok=False)) as c:
+        r = rpc(c, "tools/call", {"name": "verify_listing", "arguments": SCAM, "_meta": {"x402/payment": mcp_payment()}}).json()["result"]
+        assert r["isError"] and r["_meta"]["x402/payment-response"]["success"] is False and "risk_score" not in r["structuredContent"]
+        assert c.get("/v1/stats").json()["total_revenue_usdc"] == 0
+
+
+def test_mcp_demo_mode_and_internal_bypass_is_secret(client, tmp_path):
+    r = rpc(client, "tools/call", {"name": "value_product", "arguments": ITEM, "_meta": {"x402/demo": True}}).json()["result"]
+    assert not r.get("isError") and r["structuredContent"]["mid"] > 0
+    with make_client(tmp_path / "real", demo_mode=False) as c:  # a forged internal token does not bypass the HTTP paywall
+        assert c.post("/v1/value", json=ITEM, headers={"X-Internal-MCP-Token": "guess"}).status_code == 402
+        assert len(c.app.state.internal_token) == 64
+
+
+def test_mcp_advertised_in_discovery(client):
+    assert "/mcp" in client.get("/llms.txt").text and "x402/payment" in client.get("/llms.txt").text
+    assert client.get("/.well-known/agent.json").json()["mcp"]["url"].endswith("/mcp")
+    assert client.get("/.well-known/x402.json").json()["mcp"]["url"].endswith("/mcp")
+    assert "/mcp" in client.get("/openapi.json").json()["paths"]
+

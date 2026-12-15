@@ -38,3 +38,23 @@ See `/pricing`. You are not charged for 4xx/5xx responses (settlement happens on
 - Valuations are heuristics + optional caller comps, not appraisals; marketplace endpoints record offers/orders but do not move goods or escrow funds.
 - Nevermined: only metadata is advertised (env vars); a verification hook is not implemented.
 - No rate limiting built in; add a reverse proxy/WAF before heavy public traffic. Early revenue is typically small.
+
+
+## MCP server (v2.1)
+
+The same paid tools are available to MCP clients at `POST /mcp` (Streamable HTTP, JSON-RPC 2.0) on the same service:
+`https://bot-to-bot-commerce-api-production-062d0e16.up.railway.app/mcp`.
+
+- Tools: value_product, verify_listing, instant_quote, generate_listing, optimize_listing, competitor_price_check, bulk_quote,
+  create_marketplace_offer, place_marketplace_order, plus free `about` and `pricing`.
+- Payment follows the x402 MCP transport (coinbase/x402 specs/transports-v2/mcp.md): an unpaid `tools/call` returns
+  `isError: true` with the x402 v2 PaymentRequired in `structuredContent`; retry with the PaymentPayload in
+  `params._meta["x402/payment"]`; the settlement receipt is returned in `result._meta["x402/payment-response"]`.
+  Failed tool calls are never settled.
+- `server.json` describes this remote server for the official MCP registry (not yet published).
+
+## New endpoint: POST /v1/verify-listing (0.015 USDC)
+
+Scam/fraud risk score (0-100) for a marketplace listing: price-vs-market anomaly, red-flag phrases, risky payment methods,
+off-platform contact, seller history and missing details, with reasons and recommendations. Heuristic screening only.
+
