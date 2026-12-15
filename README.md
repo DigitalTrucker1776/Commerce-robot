@@ -58,3 +58,8 @@ The same paid tools are available to MCP clients at `POST /mcp` (Streamable HTTP
 Scam/fraud risk score (0-100) for a marketplace listing: price-vs-market anomaly, red-flag phrases, risky payment methods,
 off-platform contact, seller history and missing details, with reasons and recommendations. Heuristic screening only.
 
+
+### v2.1.1
+- GET and HEAD on paid POST routes return the same HTTP 402 challenge as POST (PAYMENT-REQUIRED header; GET body has the v2 object plus
+  v1 fields), so directory probes are not rejected with 405. They never run the paid logic or settle. GET /v1/marketplace/offers stays a free read.
+- `/.well-known/mcp.json`: MCP server discovery document (name, description, /mcp URL, streamable-http, tools summary, x402 payment info).

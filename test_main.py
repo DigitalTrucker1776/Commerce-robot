@@ -706,3 +706,55 @@ def test_mcp_advertised_in_discovery(client):
     assert client.get("/.well-known/x402.json").json()["mcp"]["url"].endswith("/mcp")
     assert "/mcp" in client.get("/openapi.json").json()["paths"]
 
+
+
+
+# ------------------------------------------- GET/HEAD probes on paid routes
+PROBE_PATHS = sorted({p for e in ENDPOINTS for p in (e.path, *e.aliases)} - {"/v1/marketplace/offers"})
+
+
+@pytest.mark.parametrize("path", PROBE_PATHS)
+def test_get_and_head_on_paid_routes_return_402(tmp_path, path):
+    ep = main.PROBE_ROUTE[path]
+    with make_client(tmp_path, demo_mode=False) as c:
+        post = c.post(ep.path, json=ep.example)
+        for method in ("GET", "HEAD"):
+            r = c.request(method, path)
+            assert r.status_code == 402, (method, path, r.status_code)
+            h = b64d(r.headers["PAYMENT-REQUIRED"])
+            assert h["x402Version"] == 2 and h["accepts"] == b64d(post.headers["PAYMENT-REQUIRED"])["accepts"]
+            assert h["accepts"][0]["amount"] == str(ep.price_micro) and h["accepts"][0]["payTo"] == DEFAULT_PAY_TO
+            assert h["accepts"][0]["network"] == "eip155:8453" and "POST" in h["error"]
+            assert r.headers["X-Pay-To"] == DEFAULT_PAY_TO and r.headers["X-Price-Atomic"] == str(ep.price_micro)
+            if method == "GET":
+                body = r.json()
+                assert body["accepts"] == h["accepts"] and body["x402v1"]["accepts"][0]["maxAmountRequired"] == str(ep.price_micro)
+                assert body["x402v1"]["accepts"][0]["network"] == "base"
+            else:
+                assert r.content == b""
+        # a GET carrying a payment header is still just a 402 (nothing runs, nothing settles)
+        r = c.get(path, headers={"PAYMENT-SIGNATURE": "abc", "X-Demo-Payment": "test"})
+        assert r.status_code == 402
+        assert c.get(path, headers={"X-PAYMENT": "abc"}).json()["x402Version"] == 1
+
+
+def test_free_get_marketplace_offers_unchanged_and_probes_not_charged(tmp_path):
+    fac = FakeFacilitator()
+    with real_client(tmp_path, fac) as c:
+        assert c.get("/v1/marketplace/offers").status_code == 200
+        assert c.get("/v1/value", headers={"PAYMENT-SIGNATURE": v2pay()}).status_code == 402
+        assert fac.calls == []
+        s = c.get("/v1/stats").json()
+        assert s["total_revenue_usdc"] == 0 and s["paid_calls"] == 0
+        assert c.post("/v1/value", json=ITEM).status_code == 402
+
+
+def test_well_known_mcp_json(client):
+    r = client.get("/.well-known/mcp.json")
+    assert r.status_code == 200
+    j = r.json()
+    assert j["url"].endswith("/mcp") and j["transport"] == "streamable-http" and j["name"]
+    names = {t["name"] for t in j["tools"]}
+    assert {"about", "pricing", "value_product", "verify_listing"} <= names and len(names) == 11
+    assert j["authentication"]["payTo"] == DEFAULT_PAY_TO
+

@@ -39,7 +39,7 @@ import risk as risk_mod
 from valuation import ENGINE_VERSION, normalize_category, normalize_condition, value_item
 
 log = logging.getLogger("commerce")
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.1.1"
 USDC_DECIMALS = 6
 MAX_BODY_BYTES = 256 * 1024
 DEFAULT_PAY_TO = "0xAC95D2e0Fdb30aD96f95DA90c02d5bfCFb8b19f9"  # owner's Base receiving address (override with PAY_TO_ADDRESS)
@@ -174,7 +174,7 @@ FREE_ENDPOINTS = [
     ("GET", "/", "Service index"), ("GET", "/health", "Health check"), ("GET", "/pricing", "Pricing catalog (JSON, or HTML for browsers)"),
     ("GET", "/llms.txt", "LLM-readable catalog"), ("GET", "/.well-known/x402.json", "x402 payment discovery"),
     ("GET", "/.well-known/x402", "x402scan discovery fan-out"), ("GET", "/favicon.ico", "Icon"),
-    ("GET", "/.well-known/agent.json", "Agent discovery manifest"), ("POST", "/mcp", "MCP server (Streamable HTTP); paid tools use x402 via _meta"), ("GET", "/v1/stats", "Usage & revenue stats (X-Admin-Key if ADMIN_API_KEY set)"),
+    ("GET", "/.well-known/agent.json", "Agent discovery manifest"), ("GET", "/.well-known/mcp.json", "MCP server discovery (for MCP directories such as mcpub.dev)"), ("POST", "/mcp", "MCP server (Streamable HTTP); paid tools use x402 via _meta"), ("GET", "/v1/stats", "Usage & revenue stats (X-Admin-Key if ADMIN_API_KEY set)"),
     ("GET", "/v1/marketplace/offers", "Browse open marketplace offers"), ("GET", "/v1/marketplace/orders/{order_id}", "Fetch an order"),
     ("GET", "/v1/quotes/{quote_id}", "Fetch a quote"), ("GET", "/v1/bulk-quotes/{quote_id}", "Fetch a bulk quote"),
     ("GET", "/v1/listings/{listing_id}", "Fetch a generated listing"),
@@ -184,6 +184,14 @@ for _e in ENDPOINTS:
     PRICE_BY_ROUTE[(_e.method, _e.path)] = _e
     for _a in _e.aliases:
         PRICE_BY_ROUTE[(_e.method, _a)] = _e
+
+# Paths that are legitimately free to read with GET (directories check these and expect 200).
+FREE_GET_PATHS = {p for m, p, _ in FREE_ENDPOINTS if m == "GET"}
+# Paid POST paths (incl. aliases) that answer GET/HEAD probes with the 402 challenge instead of 405.
+PROBE_ROUTE: dict[str, Endpoint] = {}
+for (_m, _p), _e in PRICE_BY_ROUTE.items():
+    if _m == "POST" and _p not in FREE_GET_PATHS:
+        PROBE_ROUTE[_p] = _e
 
 
 # ================================================================ database
@@ -664,8 +672,23 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         internal = request.headers.get(mcp_server.INTERNAL_HEADER)
         if internal and hmac.compare_digest(internal, app.state.internal_token):
             return await call_next(request)  # in-process MCP tool call: payment and logging handled by mcp_server
+        _m, _p = request.method, request.url.path.rstrip("/") or "/"
+        probe = PROBE_ROUTE.get(_p) if _m in ("GET", "HEAD") else None
+        if probe is not None:
+            start = time.perf_counter()
+            error = (f"Payment required: {probe.name} costs {probe.price_usdc} USDC per call. Send POST {probe.path} with a JSON body; "
+                     "a 402 from POST gives the payment requirements, then retry the POST with the PAYMENT-SIGNATURE header "
+                     "(legacy x402 v1: X-PAYMENT). GET and HEAD only advertise the requirements and never run or charge the service.")
+            response = challenge_response(request, probe, error, legacy_v1=bool(request.headers.get("x-payment")) and not request.headers.get("payment-signature"))
+            response.headers["Allow"] = "POST, GET, HEAD"
+            response.headers["X-Price-USDC"] = probe.price_usdc
+            if _m == "HEAD":
+                response = Response(status_code=402, headers=dict(response.headers), media_type="application/json")
+            await run_in_threadpool(log_usage, st.db_path, probe.path, _m, 402, clean_payer(request.headers.get("x-payer")),
+                                    probe.price_micro, 0, False, False, (time.perf_counter() - start) * 1000, None)
+            return response
         start = time.perf_counter()
-        method, path = request.method, request.url.path.rstrip("/") or "/"
+        method, path = _m, _p
         ep = PRICE_BY_ROUTE.get((method, path))
         quoted = ep.price_micro if ep else 0
         pay = PaymentState()
@@ -807,7 +830,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             "currency": "USDC", "network": s.network, "asset": s.asset, "payTo": s.pay_to, "demo_mode": s.demo_mode,
             "facilitator": s.facilitator_url, "x402Version": 2, "x402Versions": [2, 1], "network_v2": s.network_v2,
             "payment_headers": {"v2": "PAYMENT-SIGNATURE", "v1": "X-PAYMENT"},
-            "mcp": {"url": b + "/mcp", "transport": "streamable-http", "payment_meta_key": "x402/payment"},
+            "mcp": {"url": b + "/mcp", "transport": "streamable-http", "payment_meta_key": "x402/payment", "discovery": b + "/.well-known/mcp.json"},
             "endpoints": [{"method": e.method, "path": e.path, "url": b + e.path, "name": e.name, "description": e.description,
                            "price_usdc": e.price_usdc, "price_atomic": str(e.price_micro), "aliases": list(e.aliases), "example_request": e.example}
                           for e in ENDPOINTS],
@@ -853,6 +876,30 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         return {"version": 1, "resources": [b + e.path for e in ENDPOINTS],
                 "instructions": "POST JSON to a resource to receive an x402 v2 402 challenge (PAYMENT-REQUIRED header)."}
 
+    @app.get("/.well-known/mcp.json", tags=["free"])
+    def mcp_manifest(request: Request):
+        s: Settings = request.app.state.settings
+        b = base_url(request)
+        name_for = {p: mcp_server.TOOL_MAP[p][0] for p in mcp_server.TOOL_MAP}
+        tools = [{"name": "about", "description": "Free. What this server does and how x402 payment works over MCP.", "free": True},
+                 {"name": "pricing", "description": "Free. Every paid tool with its USDC price.", "free": True}]
+        tools += [{"name": name_for[e.path], "description": e.description, "free": False, "price_usdc": e.price_usdc,
+                   "http_equivalent": f"{e.method} {b}{e.path}"} for e in ENDPOINTS if e.path in name_for]
+        return {
+            "name": "bot-to-bot-commerce", "title": SERVICE_NAME, "version": APP_VERSION,
+            "description": "Pay-per-call e-commerce tools for AI agents: product valuation, listing scam-risk checks, listing generation and "
+                           "optimization, competitor price checks, instant and bulk quotes, and a marketplace ledger. Paid tools use x402 (USDC on Base).",
+            "url": b + "/mcp", "mcp_endpoint": b + "/mcp", "transport": "streamable-http", "transports": ["streamable-http"],
+            "protocolVersions": mcp_server.PROTOCOL_VERSIONS,
+            "server": {"name": "bot-to-bot-commerce", "version": APP_VERSION, "homepage": b, "repository": "https://github.com/DigitalTrucker1776/Commerce-robot",
+                       "endpoints": {"streamable-http": b + "/mcp"}},
+            "authentication": {"type": "x402", "required_for": "paid tools", "x402Version": 2, "network": s.network_v2, "asset": s.asset,
+                               "currency": "USDC", "payTo": s.pay_to,
+                               "how": "An unpaid tools/call returns isError with an x402 v2 PaymentRequired object; retry with the PaymentPayload in params._meta['x402/payment']."},
+            "tools": tools, "documentation": {"llms_txt": b + "/llms.txt", "openapi": b + "/openapi.json", "pricing": b + "/pricing",
+                                               "server_json": "https://github.com/DigitalTrucker1776/Commerce-robot/blob/main/server.json"},
+        }
+
     @app.get("/favicon.ico", include_in_schema=False)
     def favicon():
         return Response(FAVICON_ICO, media_type="image/x-icon", headers={"Cache-Control": "public, max-age=86400"})
@@ -893,6 +940,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                "## Discovery", f"- Pricing JSON/HTML: {b}/pricing", f"- x402 manifest: {b}/.well-known/x402.json",
                f"- Agent manifest: {b}/.well-known/agent.json", f"- OpenAPI: {b}/openapi.json", f"- Health: {b}/health", "",
                "## MCP server", f"- URL: {b}/mcp (Streamable HTTP, JSON-RPC 2.0; add it as a remote MCP server)",
+               f"- MCP discovery: {b}/.well-known/mcp.json",
                "- Same tools as the paid endpoints (value_product, verify_listing, instant_quote, generate_listing, optimize_listing, competitor_price_check, bulk_quote, create_marketplace_offer, place_marketplace_order) plus free 'about' and 'pricing'.",
                "- Payment (x402 MCP transport): an unpaid tools/call returns isError with the x402 v2 PaymentRequired in structuredContent; retry with the PaymentPayload in params._meta['x402/payment']; the receipt is in result._meta['x402/payment-response'].",
                "", "## Paid endpoints", ""]
