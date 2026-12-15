@@ -62,9 +62,13 @@ def test_llms_txt_lists_every_endpoint_with_price(client):
 
 def test_well_known_x402(client):
     j = client.get("/.well-known/x402.json").json()
-    assert j["x402Version"] == 1 and j["payTo"] == DEFAULT_PAY_TO and len(j["resources"]) == len(ENDPOINTS)
+    assert j["x402Version"] == 2 and j["payTo"] == DEFAULT_PAY_TO and len(j["resources"]) == len(ENDPOINTS)
+    assert j["network"] == "eip155:8453" and j["networkV1"] == "base"
     a = j["resources"][0]["accepts"][0]
-    assert a["scheme"] == "exact" and a["network"] == "base" and a["maxAmountRequired"] == str(ENDPOINTS[0].price_micro)
+    assert a["scheme"] == "exact" and a["network"] == "eip155:8453" and a["amount"] == str(ENDPOINTS[0].price_micro)
+    assert "maxAmountRequired" not in a and j["resources"][0]["extensions"]["bazaar"]["info"]["input"]["method"] == "POST"
+    a1 = j["resources"][0]["x402v1"]["accepts"][0]
+    assert a1["network"] == "base" and a1["maxAmountRequired"] == str(ENDPOINTS[0].price_micro)
 
 
 def test_well_known_agent(client):
@@ -85,11 +89,13 @@ def test_402_challenge_for_every_paid_endpoint(client, ep):
     r = client.request(ep.method, ep.path, json=ep.example)
     assert r.status_code == 402
     b = r.json()
-    assert b["x402Version"] == 1
+    assert b["x402Version"] == 2
     a = b["accepts"][0]
-    assert a["scheme"] == "exact" and a["network"] == "base" and a["maxAmountRequired"] == str(ep.price_micro)
+    assert a["scheme"] == "exact" and a["network"] == "eip155:8453" and a["amount"] == str(ep.price_micro)
     assert a["payTo"] == DEFAULT_PAY_TO and a["asset"] == "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
-    assert a["resource"].endswith(ep.path) and a["description"]
+    assert b["resource"]["url"].endswith(ep.path) and b["resource"]["description"]
+    a1 = b["x402v1"]["accepts"][0]
+    assert a1["network"] == "base" and a1["maxAmountRequired"] == str(ep.price_micro) and a1["resource"].endswith(ep.path)
     assert r.headers["X-Price-USDC"] == ep.price_usdc and r.headers["X-Payment-Network"] == "base"
     assert r.headers["X-Pay-To"] == DEFAULT_PAY_TO and "payment-info" in r.headers["Link"]
 
@@ -342,14 +348,17 @@ def test_db_path_env_var(tmp_path, monkeypatch):
 # ------------------------------------------------------------ real (non-demo) mode
 class FakeFacilitator:
     def __init__(self, valid=True, settle_ok=True):
-        self.valid, self.settle_ok, self.calls = valid, settle_ok, []
+        self.valid, self.settle_ok, self.calls, self.versions, self.reqs = valid, settle_ok, [], [], []
 
-    async def verify(self, payload, req):
-        self.calls.append(("verify", req["maxAmountRequired"]))
+    async def verify(self, payload, req, version=1):
+        self.calls.append(("verify", req.get("maxAmountRequired") or req.get("amount")))
+        self.versions.append(version)
+        self.reqs.append(req)
         return {"isValid": self.valid, "invalidReason": None if self.valid else "insufficient_funds", "payer": "0xRealPayer"}
 
-    async def settle(self, payload, req):
-        self.calls.append(("settle", req["maxAmountRequired"]))
+    async def settle(self, payload, req, version=1):
+        self.calls.append(("settle", req.get("maxAmountRequired") or req.get("amount")))
+        self.versions.append(version)
         return {"success": self.settle_ok, "transaction": "0xabc123", "network": "base", "payer": "0xRealPayer",
                 "errorReason": None if self.settle_ok else "settle_failed"}
 
@@ -368,7 +377,7 @@ def real_client(tmp_path, fac):
 def test_real_mode_rejects_demo_header_and_requires_payment(tmp_path):
     with real_client(tmp_path, FakeFacilitator()) as c:
         r = c.post("/v1/value", json=ITEM, headers=DEMO)
-        assert r.status_code == 402 and r.json()["error"] == "X-PAYMENT header is required" and "demo_mode" not in r.json()
+        assert r.status_code == 402 and r.json()["error"] == "PAYMENT-SIGNATURE header is required" and "demo_mode" not in r.json()
         assert c.post("/v1/value", json=ITEM, headers={"X-PAYMENT": "!!notbase64"}).status_code == 402
 
 
@@ -413,7 +422,7 @@ def test_discovery_metadata_for_indexers(client, monkeypatch):
     monkeypatch.setenv("CONTACT_EMAIL", "ops@example.com")
     r = client.post("/v1/value", json={})
     assert r.status_code == 402
-    acc = r.json()["accepts"][0]
+    acc = r.json()["x402v1"]["accepts"][0]
     inp = acc["outputSchema"]["input"]
     assert inp["type"] == "http" and inp["method"] == "POST" and inp["discoverable"] is True
     assert r.json()["extensions"]["bazaar"]["info"]["input"]["body"]["title"]
@@ -426,5 +435,123 @@ def test_discovery_metadata_for_indexers(client, monkeypatch):
     assert spec["paths"]["/health"]["get"]["security"] == []
     assert "x-payment-info" not in spec["paths"]["/health"]["get"]
     m = client.get("/.well-known/x402.json").json()
-    assert m["resources"][0]["accepts"][0]["outputSchema"]["input"]["discoverable"] is True
+    assert m["resources"][0]["x402v1"]["accepts"][0]["outputSchema"]["input"]["discoverable"] is True
+    assert "PAYMENT-REQUIRED" in json.dumps(op["responses"]["402"])
 
+
+
+# ------------------------------------------------------------------ x402 v2
+V2_REQ = {"scheme": "exact", "network": "eip155:8453", "amount": "10000", "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+          "payTo": DEFAULT_PAY_TO, "maxTimeoutSeconds": 60, "extra": {"name": "USD Coin", "version": "2"}}
+
+
+def b64d(v):
+    return json.loads(base64.b64decode(v + "=" * (-len(v) % 4)))
+
+
+def v2pay(**accepted_overrides):
+    acc = {**V2_REQ, **accepted_overrides}
+    return base64.b64encode(json.dumps({"x402Version": 2, "resource": {"url": "http://testserver/v1/value"}, "accepted": acc,
+                                        "payload": {"signature": "0x", "authorization": {"from": "0xRealPayer", "to": DEFAULT_PAY_TO,
+                                                                                         "value": acc["amount"]}}}).encode()).decode()
+
+
+@pytest.mark.parametrize("ep", ENDPOINTS, ids=lambda e: e.path)
+def test_v2_payment_required_header_for_every_paid_endpoint(tmp_path, ep):
+    with make_client(tmp_path, demo_mode=False) as c:
+        r = c.request(ep.method, ep.path, json=ep.example)
+    assert r.status_code == 402
+    h = b64d(r.headers["PAYMENT-REQUIRED"])
+    assert h["x402Version"] == 2 and h["error"] == "PAYMENT-SIGNATURE header is required"
+    assert h["resource"]["url"] == "http://testserver" + ep.path and h["resource"]["mimeType"] == "application/json"
+    assert len(h["resource"]["serviceName"]) <= 32 and len(h["resource"]["tags"]) <= 5
+    a = h["accepts"][0]
+    assert a == {**V2_REQ, "amount": str(ep.price_micro)}
+    bz = h["extensions"]["bazaar"]
+    assert bz["info"]["input"]["type"] == "http" and bz["info"]["input"]["method"] == ep.method and bz["info"]["input"]["bodyType"] == "json"
+    assert bz["schema"]["properties"]["input"]["properties"]["body"]["type"] == "object"
+    body = r.json()
+    assert {k: v for k, v in body.items() if k != "x402v1"} == h  # JSON body is the same v2 object
+    assert "PAYMENT-REQUIRED" in r.headers.get("access-control-expose-headers", "PAYMENT-REQUIRED")
+
+
+def test_v2_payment_verify_and_settle(tmp_path):
+    fac = FakeFacilitator()
+    with real_client(tmp_path, fac) as c:
+        r = c.post("/v1/value", json=ITEM, headers={"PAYMENT-SIGNATURE": v2pay()})
+        assert r.status_code == 200, r.text
+        pr = b64d(r.headers["PAYMENT-RESPONSE"])
+        assert pr["success"] and pr["transaction"] == "0xabc123" and "X-PAYMENT-RESPONSE" not in r.headers
+        assert fac.calls == [("verify", "10000"), ("settle", "10000")] and fac.versions == [2, 2]
+        assert fac.reqs[0] == V2_REQ
+        assert c.get("/v1/stats").json()["real_revenue_usdc"] == pytest.approx(0.01)
+
+
+def test_v2_settle_network_defaults_to_caip2(tmp_path):
+    class F(FakeFacilitator):
+        async def settle(self, payload, req, version=1):
+            return {"success": True, "transaction": "0xdef", "payer": "0xRealPayer"}
+    with real_client(tmp_path, F()) as c:
+        r = c.post("/v1/value", json=ITEM, headers={"PAYMENT-SIGNATURE": v2pay()})
+        assert r.status_code == 200 and b64d(r.headers["PAYMENT-RESPONSE"])["network"] == "eip155:8453"
+
+
+@pytest.mark.parametrize("override", [{"payTo": "0x0000000000000000000000000000000000000001"}, {"amount": "1"},
+                                      {"network": "base"}, {"network": "eip155:84532"},
+                                      {"asset": "0x036CbD53842c5426634e7929541eC2318f3dCF7e"}])
+def test_v2_mismatched_accepted_rejected_before_facilitator(tmp_path, override):
+    fac = FakeFacilitator()
+    with real_client(tmp_path, fac) as c:
+        r = c.post("/v1/value", json=ITEM, headers={"PAYMENT-SIGNATURE": v2pay(**override)})
+    assert r.status_code == 402 and fac.calls == [] and b64d(r.headers["PAYMENT-REQUIRED"])["x402Version"] == 2
+
+
+def test_v2_invalid_signature_and_failed_settlement_not_charged(tmp_path):
+    with real_client(tmp_path, FakeFacilitator(valid=False)) as c:
+        r = c.post("/v1/value", json=ITEM, headers={"PAYMENT-SIGNATURE": v2pay()})
+        assert r.status_code == 402 and r.json()["error"] == "insufficient_funds" and r.json()["x402Version"] == 2
+    with real_client(tmp_path, FakeFacilitator(settle_ok=False)) as c:
+        r = c.post("/v1/value", json=ITEM, headers={"PAYMENT-SIGNATURE": v2pay()})
+        assert r.status_code == 402 and b64d(r.headers["PAYMENT-RESPONSE"])["success"] is False
+        assert c.get("/v1/stats").json()["total_revenue_usdc"] == 0
+    with real_client(tmp_path, FakeFacilitator()) as c:
+        assert c.post("/v1/value", json=ITEM, headers={"PAYMENT-SIGNATURE": "!!bad"}).status_code == 402
+        assert c.post("/v1/value", json=ITEM, headers={"PAYMENT-SIGNATURE": base64.b64encode(b'{"x402Version":3}').decode()}).status_code == 402
+
+
+def test_v1_payment_still_uses_v1_facilitator_format(tmp_path):
+    fac = FakeFacilitator(valid=False)
+    with real_client(tmp_path, fac) as c:
+        r = c.post("/v1/value", json=ITEM, headers={"X-PAYMENT": xpay()})
+    assert r.status_code == 402 and fac.versions == [1] and fac.reqs[0]["network"] == "base"
+    assert fac.reqs[0]["maxAmountRequired"] == "10000" and r.json()["x402Version"] == 1  # v1 client gets v1 body
+    assert b64d(r.headers["PAYMENT-REQUIRED"])["x402Version"] == 2
+
+
+def test_facilitator_receives_versioned_body(tmp_path, monkeypatch):
+    sent = []
+
+    async def fake_post(self, action, payload):
+        sent.append((action, payload))
+        return {"isValid": False, "invalidReason": "invalid_exact_evm_signature"}
+    monkeypatch.setattr(main.HttpFacilitator, "_post", fake_post)
+    with make_client(tmp_path, demo_mode=False) as c:
+        c.post("/v1/value", json=ITEM, headers={"PAYMENT-SIGNATURE": v2pay()})
+        c.post("/v1/value", json=ITEM, headers={"X-PAYMENT": xpay()})
+    assert [a for a, _ in sent] == ["verify", "verify"]
+    assert sent[0][1]["x402Version"] == 2 and sent[0][1]["paymentRequirements"]["network"] == "eip155:8453"
+    assert sent[0][1]["paymentPayload"]["accepted"]["amount"] == "10000"
+    assert sent[1][1]["x402Version"] == 1 and sent[1][1]["paymentRequirements"]["network"] == "base"
+
+
+def test_favicon_and_fanout(client):
+    r = client.get("/favicon.ico")
+    assert r.status_code == 200 and r.headers["content-type"] == "image/x-icon" and r.content[:4] == bytes([0, 0, 1, 0])
+    f = client.get("/.well-known/x402").json()
+    assert f["version"] == 1 and len(f["resources"]) == len(ENDPOINTS) and f["resources"][0].startswith("http")
+
+
+def test_caip2_network_env_accepted(tmp_path, monkeypatch):
+    monkeypatch.setenv("X402_NETWORK", "eip155:8453")
+    s = Settings.from_env(db_path=str(tmp_path / "x.db"))
+    assert s.network == "base" and s.network_v2 == "eip155:8453"

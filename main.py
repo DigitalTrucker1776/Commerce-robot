@@ -42,6 +42,13 @@ DEFAULT_PAY_TO = "0xAC95D2e0Fdb30aD96f95DA90c02d5bfCFb8b19f9"  # owner's Base re
 USDC_BASE = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
 USDC_BASE_SEPOLIA = "0x036CbD53842c5426634e7929541eC2318f3dCF7e"
 ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
+# x402 v2 uses CAIP-2 network ids; v1 uses short names.
+CAIP2_BY_NETWORK = {"base": "eip155:8453", "base-sepolia": "eip155:84532"}
+NETWORK_BY_CAIP2 = {v: k for k, v in CAIP2_BY_NETWORK.items()}
+SERVICE_NAME = "Bot-to-Bot Commerce API"  # x402 v2 resource.serviceName (<= 32 printable ASCII chars)
+SERVICE_TAGS = ["ecommerce", "valuation", "pricing", "listings", "marketplace"]
+MAX_TIMEOUT_SECONDS = 60
+FAVICON_ICO = base64.b64decode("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")
 
 
 # =============================================================== settings
@@ -73,6 +80,7 @@ class Settings:
     def from_env(cls, **overrides: Any) -> "Settings":
         e = os.environ
         network = e.get("X402_NETWORK", "base").strip() or "base"
+        network = NETWORK_BY_CAIP2.get(network, network)  # accept "eip155:8453" too
         default_asset = USDC_BASE_SEPOLIA if network == "base-sepolia" else USDC_BASE
         s = cls(
             db_path=e.get("DB_PATH") or str(Path(__file__).resolve().parent / "commerce.db"),
@@ -93,6 +101,11 @@ class Settings:
             setattr(s, k, v)
         s.validate()
         return s
+
+    @property
+    def network_v2(self) -> str:
+        """CAIP-2 network id used by x402 v2 (e.g. eip155:8453 for Base mainnet)."""
+        return CAIP2_BY_NETWORK.get(self.network, self.network)
 
     def validate(self) -> None:
         if not ADDRESS_RE.match(self.pay_to):
@@ -151,6 +164,7 @@ ENDPOINTS: list[Endpoint] = [
 FREE_ENDPOINTS = [
     ("GET", "/", "Service index"), ("GET", "/health", "Health check"), ("GET", "/pricing", "Pricing catalog (JSON, or HTML for browsers)"),
     ("GET", "/llms.txt", "LLM-readable catalog"), ("GET", "/.well-known/x402.json", "x402 payment discovery"),
+    ("GET", "/.well-known/x402", "x402scan discovery fan-out"), ("GET", "/favicon.ico", "Icon"),
     ("GET", "/.well-known/agent.json", "Agent discovery manifest"), ("GET", "/v1/stats", "Usage & revenue stats (X-Admin-Key if ADMIN_API_KEY set)"),
     ("GET", "/v1/marketplace/offers", "Browse open marketplace offers"), ("GET", "/v1/marketplace/orders/{order_id}", "Fetch an order"),
     ("GET", "/v1/quotes/{quote_id}", "Fetch a quote"), ("GET", "/v1/bulk-quotes/{quote_id}", "Fetch a bulk quote"),
@@ -405,9 +419,33 @@ def accept_entry(st: Settings, ep: Endpoint, resource: str) -> dict:
     return {
         "scheme": "exact", "network": st.network, "maxAmountRequired": str(ep.price_micro), "resource": resource,
         "description": f"{ep.name}: {ep.description}", "mimeType": "application/json", "payTo": st.pay_to,
-        "maxTimeoutSeconds": 60, "asset": st.asset, "extra": {"name": st.asset_name, "version": st.asset_version},
+        "maxTimeoutSeconds": MAX_TIMEOUT_SECONDS, "asset": st.asset, "extra": {"name": st.asset_name, "version": st.asset_version},
         "outputSchema": output_schema(ep),
     }
+
+
+def accept_entry_v2(st: Settings, ep: Endpoint) -> dict:
+    """x402 v2 PaymentRequirements (scheme exact, CAIP-2 network, amount in atomic units)."""
+    return {"scheme": "exact", "network": st.network_v2, "amount": str(ep.price_micro), "asset": st.asset, "payTo": st.pay_to,
+            "maxTimeoutSeconds": MAX_TIMEOUT_SECONDS, "extra": {"name": st.asset_name, "version": st.asset_version}}
+
+
+def resource_info(ep: Endpoint, url: str) -> dict:
+    return {"url": url, "description": f"{ep.name}: {ep.description}", "mimeType": "application/json",
+            "serviceName": SERVICE_NAME, "tags": SERVICE_TAGS}
+
+
+def payment_required_v2(st: Settings, ep: Endpoint, url: str, error: Optional[str] = None) -> dict:
+    """x402 v2 PaymentRequired object (sent base64-encoded in the PAYMENT-REQUIRED header and as the JSON body)."""
+    body: dict = {"x402Version": 2}
+    if error:
+        body["error"] = error
+    body.update({"resource": resource_info(ep, url), "accepts": [accept_entry_v2(st, ep)], "extensions": {"bazaar": bazaar_extension(ep)}})
+    return body
+
+
+def b64json(obj: dict) -> str:
+    return base64.b64encode(json.dumps(obj, separators=(",", ":")).encode()).decode()
 
 
 def bazaar_extension(ep: Endpoint) -> dict:
@@ -419,23 +457,35 @@ def bazaar_extension(ep: Endpoint) -> dict:
                        "properties": {"input": {"type": "object", "properties": {
                            "type": {"type": "string", "const": "http"}, "method": {"type": "string", "enum": [ep.method]},
                            "bodyType": {"type": "string", "enum": ["json"]}, "body": body_schema},
-                           "required": ["type", "bodyType", "body"], "additionalProperties": False},
-                           "output": {"type": "object", "properties": {"type": {"type": "string"}, "example": {"type": "object"}}, "required": ["type"]}},
+                           "required": ["type", "method", "bodyType", "body"], "additionalProperties": False},
+                           "output": {"type": "object", "properties": {"type": {"type": "string"}, "example": {"type": "object", "description": ep.description}}, "required": ["type"]}},
                        "required": ["input"]}}
 
 
-def challenge_response(request: Request, ep: Endpoint, error: str) -> JSONResponse:
+def challenge_response(request: Request, ep: Endpoint, error: str, legacy_v1: bool = False,
+                       payment_response: Optional[dict] = None) -> JSONResponse:
+    """402 challenge. x402 v2 is canonical: base64 PaymentRequired in the PAYMENT-REQUIRED header, and the same v2 object
+    as the JSON body. v1 requirements are kept under body["x402v1"] for legacy clients. When the client paid with a v1
+    X-PAYMENT header (legacy_v1=True) the body is the v1 shape instead, so v1 clients see the format they speak."""
     st: Settings = request.app.state.settings
     resource = base_url(request) + request.url.path
-    body = {"x402Version": 1, "error": error, "accepts": [accept_entry(st, ep, resource)],
-            "extensions": {"bazaar": bazaar_extension(ep)}}
+    v2 = payment_required_v2(st, ep, resource, error)
+    v1 = {"x402Version": 1, "error": error, "accepts": [accept_entry(st, ep, resource)], "extensions": {"bazaar": bazaar_extension(ep)}}
+    if legacy_v1:
+        body = v1
+    else:
+        body = dict(v2)
+        body["x402v1"] = {"x402Version": 1, "accepts": v1["accepts"]}
     if st.demo_mode:
         body["demo_mode"] = {"enabled": True, "how": "Send header 'X-Demo-Payment: any-value' (and optionally 'X-Payer: <wallet>') to simulate payment. No funds move."}
     headers = {
+        "PAYMENT-REQUIRED": b64json(v2),
         "X-Payment-Required": "true", "X-Price-USDC": ep.price_usdc, "X-Price-Atomic": str(ep.price_micro),
         "X-Payment-Network": st.network, "X-Payment-Asset": st.asset, "X-Pay-To": st.pay_to,
         "Link": '</.well-known/x402.json>; rel="payment-info", </pricing>; rel="describedby"', "Cache-Control": "no-store",
     }
+    if payment_response is not None and not legacy_v1:
+        headers["PAYMENT-RESPONSE"] = b64json(payment_response)
     return JSONResponse(body, status_code=402, headers=headers)
 
 
@@ -454,11 +504,26 @@ class HttpFacilitator:
             r.raise_for_status()
             return r.json()
 
-    async def verify(self, payment_payload: dict, requirements: dict) -> dict:
-        return await self._post("verify", {"x402Version": 1, "paymentPayload": payment_payload, "paymentRequirements": requirements})
+    async def verify(self, payment_payload: dict, requirements: dict, version: int = 1) -> dict:
+        return await self._post("verify", {"x402Version": version, "paymentPayload": payment_payload, "paymentRequirements": requirements})
 
-    async def settle(self, payment_payload: dict, requirements: dict) -> dict:
-        return await self._post("settle", {"x402Version": 1, "paymentPayload": payment_payload, "paymentRequirements": requirements})
+    async def settle(self, payment_payload: dict, requirements: dict, version: int = 1) -> dict:
+        return await self._post("settle", {"x402Version": version, "paymentPayload": payment_payload, "paymentRequirements": requirements})
+
+
+def v2_accepted_mismatch(st: Settings, ep: Endpoint, payload: dict) -> Optional[str]:
+    """Reject a v2 payload whose 'accepted' requirements are not exactly ours (cheap pre-check before the facilitator)."""
+    acc = payload.get("accepted")
+    if not isinstance(acc, dict):
+        return "PAYMENT-SIGNATURE payload is missing 'accepted'"
+    want = accept_entry_v2(st, ep)
+    if str(acc.get("scheme")) != "exact" or str(acc.get("network")) != want["network"]:
+        return "unsupported scheme or network (expected exact on " + want["network"] + ")"
+    if str(acc.get("payTo", "")).lower() != st.pay_to.lower() or str(acc.get("asset", "")).lower() != st.asset.lower():
+        return "payment payTo/asset does not match requirements"
+    if str(acc.get("amount")) != want["amount"]:
+        return "payment amount does not match requirements"
+    return None
 
 
 def decode_payment_header(value: str) -> dict:
@@ -481,6 +546,7 @@ class PaymentState:
     payload: Optional[dict] = None
     requirements: Optional[dict] = None
     tx_hash: Optional[str] = None
+    version: int = 1
 
 
 # ============================================================== usage log
@@ -524,7 +590,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         info = schema.setdefault("info", {})
         info["x-guidance"] = (
             "Pay-per-call e-commerce intelligence for AI agents. POST JSON to a paid endpoint, receive HTTP 402 with x402 payment "
-            "requirements (USDC on Base), pay, then retry with the X-PAYMENT header. Start with POST /v1/value (product/collectible "
+            "requirements (x402 v2: base64 PaymentRequired in the PAYMENT-REQUIRED header, USDC on Base eip155:8453), pay, then retry with the "
+            "PAYMENT-SIGNATURE header (legacy x402 v1 X-PAYMENT also accepted). Start with POST /v1/value (product/collectible "
             "valuation: low/mid/high value, quick-sale and list price, confidence). Other endpoints: /v1/generate-listing, "
             "/v1/optimize-listing, /v1/competitor-price-check, /v1/quote, /v1/bulk-quote, /v1/marketplace/offers and /v1/marketplace/orders. "
             "Valuations are heuristic estimates, not appraisals. Catalog: /llms.txt, /pricing, /.well-known/x402.json.")
@@ -540,7 +607,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                                             "protocols": [{"x402": {}}]}
                     op["summary"] = ep.name
                     op["description"] = ep.description
-                    op.setdefault("responses", {})["402"] = {"description": "Payment Required (x402 payment requirements in body)"}
+                    op.setdefault("responses", {})["402"] = {"description": "Payment Required: x402 v2 PaymentRequired (base64 JSON) in the PAYMENT-REQUIRED header; same object as JSON body",
+                                                          "headers": {"PAYMENT-REQUIRED": {"description": "base64-encoded x402 v2 PaymentRequired", "schema": {"type": "string"}}}}
                 elif isinstance(op, dict) and "responses" in op:
                     op["security"] = []
         app.openapi_schema = schema
@@ -548,7 +616,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     app.openapi = custom_openapi
     app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"],
-                       expose_headers=["X-PAYMENT-RESPONSE", "X-Price-USDC", "X-Payment-Mode"])
+                       expose_headers=["PAYMENT-REQUIRED", "PAYMENT-RESPONSE", "X-PAYMENT-RESPONSE", "X-Price-USDC", "X-Payment-Mode"])
 
     # ------------------------------------------------------------- gate
     @app.middleware("http")
@@ -570,42 +638,56 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             return resp
 
         if ep:
+            sig_hdr = request.headers.get("payment-signature")
+            x_pay = request.headers.get("x-payment")
+            raw = sig_hdr or x_pay
             if st.demo_mode:
                 demo_hdr = request.headers.get("x-demo-payment")
-                x_pay = request.headers.get("x-payment")
-                if demo_hdr or x_pay:
+                if demo_hdr or raw:
                     pay.verified, pay.demo = True, True
-                    if x_pay and not pay.payer:
+                    if raw and not pay.payer:
                         try:
-                            auth = decode_payment_header(x_pay).get("payload", {}).get("authorization", {})
+                            auth = decode_payment_header(raw).get("payload", {}).get("authorization", {})
                             pay.payer = clean_payer(auth.get("from"))
                         except Exception:
                             pass
-            else:
-                x_pay = request.headers.get("x-payment")
-                if x_pay:
-                    try:
-                        pay.payload = decode_payment_header(x_pay)
-                    except Exception:
-                        response = challenge_response(request, ep, "invalid X-PAYMENT header (expected base64-encoded JSON)")
-                    if response is None:
+            elif raw:
+                hdr_name = "PAYMENT-SIGNATURE" if sig_hdr else "X-PAYMENT"
+                legacy = not sig_hdr
+                try:
+                    pay.payload = decode_payment_header(raw)
+                    if not isinstance(pay.payload, dict):
+                        raise ValueError("not an object")
+                except Exception:
+                    response = challenge_response(request, ep, f"invalid {hdr_name} header (expected base64-encoded JSON)", legacy_v1=legacy)
+                if response is None:
+                    pv = pay.payload.get("x402Version", 2 if sig_hdr else 1)
+                    if pv == 2:
+                        pay.version, legacy = 2, False
+                        mismatch = v2_accepted_mismatch(st, ep, pay.payload)
+                        if mismatch:
+                            response = challenge_response(request, ep, mismatch)
+                        pay.requirements = accept_entry_v2(st, ep)
+                    elif pv == 1:
+                        pay.version, legacy = 1, True
                         pay.requirements = accept_entry(st, ep, base_url(request) + request.url.path)
-                        try:
-                            res = await app.state.facilitator.verify(pay.payload, pay.requirements)
-                        except Exception as exc:
-                            log.warning("facilitator verify failed: %s", exc)
-                            response = challenge_response(request, ep, "payment verification unavailable")
+                    else:
+                        response = challenge_response(request, ep, f"unsupported x402Version {pv!r} (use 2, or 1 for legacy)", legacy_v1=legacy)
+                if response is None:
+                    try:
+                        res = await app.state.facilitator.verify(pay.payload, pay.requirements, pay.version)
+                    except Exception as exc:
+                        log.warning("facilitator verify failed: %s", exc)
+                        response = challenge_response(request, ep, "payment verification unavailable", legacy_v1=legacy)
+                    else:
+                        if res.get("isValid"):
+                            pay.verified = True
+                            pay.payer = clean_payer(res.get("payer")) or clean_payer(
+                                (pay.payload.get("payload") or {}).get("authorization", {}).get("from")) or pay.payer
                         else:
-                            if res.get("isValid"):
-                                pay.verified = True
-                                pay.payer = clean_payer(res.get("payer")) or clean_payer(
-                                    (pay.payload.get("payload") or {}).get("authorization", {}).get("from")) or pay.payer
-                            else:
-                                response = challenge_response(request, ep, res.get("invalidReason") or "payment invalid")
-                else:
-                    response = challenge_response(request, ep, "X-PAYMENT header is required")
+                            response = challenge_response(request, ep, res.get("invalidReason") or "payment invalid", legacy_v1=legacy)
             if not pay.verified and response is None:
-                response = challenge_response(request, ep, "X-PAYMENT header is required")
+                response = challenge_response(request, ep, "PAYMENT-SIGNATURE header is required")
 
         paid = 0
         if response is None:
@@ -620,18 +702,21 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                     response.headers["X-Payment-Mode"] = "demo"
                 else:
                     try:
-                        settle = await app.state.facilitator.settle(pay.payload, pay.requirements)
+                        settle = await app.state.facilitator.settle(pay.payload, pay.requirements, pay.version)
                     except Exception as exc:
                         log.warning("facilitator settle failed: %s", exc)
                         settle = {"success": False, "errorReason": "settlement unavailable"}
+                    net = st.network_v2 if pay.version == 2 else st.network
                     if settle.get("success"):
                         paid = ep.price_micro
                         pay.tx_hash = settle.get("transaction")
                         pay.payer = clean_payer(settle.get("payer")) or pay.payer
-                        response.headers["X-PAYMENT-RESPONSE"] = base64.b64encode(json.dumps(
-                            {"success": True, "transaction": pay.tx_hash, "network": settle.get("network", st.network), "payer": pay.payer}).encode()).decode()
+                        receipt = {"success": True, "transaction": pay.tx_hash, "network": settle.get("network") or net, "payer": pay.payer}
+                        response.headers["PAYMENT-RESPONSE" if pay.version == 2 else "X-PAYMENT-RESPONSE"] = b64json(receipt)
                     else:
-                        response = challenge_response(request, ep, settle.get("errorReason") or "settlement failed")
+                        reason = settle.get("errorReason") or "settlement failed"
+                        response = challenge_response(request, ep, reason, legacy_v1=pay.version == 1, payment_response={
+                            "success": False, "errorReason": reason, "transaction": "", "network": net, "payer": pay.payer or ""})
                         pay.verified = False
             if ep:
                 response.headers["X-Price-USDC"] = ep.price_usdc
@@ -677,7 +762,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         b = base_url(request)
         return {
             "currency": "USDC", "network": s.network, "asset": s.asset, "payTo": s.pay_to, "demo_mode": s.demo_mode,
-            "facilitator": s.facilitator_url, "x402Version": 1,
+            "facilitator": s.facilitator_url, "x402Version": 2, "x402Versions": [2, 1], "network_v2": s.network_v2,
+            "payment_headers": {"v2": "PAYMENT-SIGNATURE", "v1": "X-PAYMENT"},
             "endpoints": [{"method": e.method, "path": e.path, "url": b + e.path, "name": e.name, "description": e.description,
                            "price_usdc": e.price_usdc, "price_atomic": str(e.price_micro), "aliases": list(e.aliases), "example_request": e.example}
                           for e in ENDPOINTS],
@@ -705,17 +791,32 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         b = base_url(request)
         resources = []
         for e in ENDPOINTS:
-            resources.append({"resource": b + e.path, "method": e.method, "type": "http", "x402Version": 1,
-                              "accepts": [accept_entry(s, e, b + e.path)], "metadata": {"name": e.name, "price_usdc": e.price_usdc}})
-        return {"x402Version": 1, "name": "Bot-to-Bot Commerce API", "network": s.network, "asset": s.asset, "payTo": s.pay_to,
-                "facilitator": s.facilitator_url, "demo_mode": s.demo_mode, "resources": resources}
+            resources.append({"resource": b + e.path, "method": e.method, "type": "http", "x402Version": 2,
+                              "resourceInfo": resource_info(e, b + e.path), "accepts": [accept_entry_v2(s, e)],
+                              "extensions": {"bazaar": bazaar_extension(e)},
+                              "x402v1": {"x402Version": 1, "accepts": [accept_entry(s, e, b + e.path)]},
+                              "metadata": {"name": e.name, "price_usdc": e.price_usdc}})
+        return {"x402Version": 2, "x402Versions": [2, 1], "name": SERVICE_NAME, "network": s.network_v2, "networkV1": s.network,
+                "asset": s.asset, "payTo": s.pay_to, "facilitator": s.facilitator_url, "demo_mode": s.demo_mode,
+                "payment_headers": {"v2": "PAYMENT-SIGNATURE", "v1": "X-PAYMENT"}, "resources": resources}
+
+    @app.get("/.well-known/x402", tags=["free"])
+    def x402_fanout(request: Request):
+        """x402scan discovery fan-out (compatibility format)."""
+        b = base_url(request)
+        return {"version": 1, "resources": [b + e.path for e in ENDPOINTS],
+                "instructions": "POST JSON to a resource to receive an x402 v2 402 challenge (PAYMENT-REQUIRED header)."}
+
+    @app.get("/favicon.ico", include_in_schema=False)
+    def favicon():
+        return Response(FAVICON_ICO, media_type="image/x-icon", headers={"Cache-Control": "public, max-age=86400"})
 
     @app.get("/.well-known/agent.json", tags=["free"])
     def agent_manifest(request: Request):
         s: Settings = request.app.state.settings
         b = base_url(request)
         payments: list[dict] = [{"protocol": "x402", "scheme": "exact", "network": s.network, "asset": s.asset, "currency": "USDC",
-                                 "payTo": s.pay_to, "discovery": b + "/.well-known/x402.json"}]
+                                 "network_v2": s.network_v2, "x402Versions": [2, 1], "payTo": s.pay_to, "discovery": b + "/.well-known/x402.json"}]
         if s.nevermined_api_key or s.nevermined_plan_id:
             payments.append({"protocol": "nevermined", "plan_id": s.nevermined_plan_id, "agent_id": s.nevermined_agent_id,
                              "status": "metadata-only: verification hook not enabled in this build"})
@@ -735,9 +836,10 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         out = ["# Bot-to-Bot Commerce API", "",
                "> Pay-per-call product valuation, listing, pricing-intelligence and marketplace services for AI agents. Payments in USDC via the x402 protocol.", "",
                "## Payment (x402)",
-               f"- Network: {s.network}", f"- Asset (USDC): {s.asset}", f"- payTo: {s.pay_to}", "- Scheme: exact", f"- Facilitator: {s.facilitator_url}",
-               "- Flow: call a paid endpoint -> receive HTTP 402 with JSON {x402Version, accepts[...]} -> retry with base64 X-PAYMENT header.",
-               "- Amounts in 'maxAmountRequired' are USDC base units (6 decimals): 10000 = 0.01 USDC.",
+               f"- Network: {s.network_v2} (x402 v2) / {s.network} (x402 v1)", f"- Asset (USDC): {s.asset}", f"- payTo: {s.pay_to}", "- Scheme: exact", f"- Facilitator: {s.facilitator_url}",
+               "- Flow (x402 v2): call a paid endpoint -> HTTP 402 with base64 PaymentRequired in the PAYMENT-REQUIRED header (same JSON in the body) -> retry with base64 PAYMENT-SIGNATURE header.",
+               "- Legacy x402 v1: v1 requirements are in the 402 body under 'x402v1'; retry with base64 X-PAYMENT header.",
+               "- Amounts ('amount' in v2, 'maxAmountRequired' in v1) are USDC base units (6 decimals): 10000 = 0.01 USDC.",
                "- You are only charged for successful (2xx) responses.",
                f"- Demo mode: {'ON - send header X-Demo-Payment: test to simulate payment (no funds move)' if s.demo_mode else 'OFF - real payments verified via facilitator'}",
                "- Optional header X-Payer: <wallet id> lets us attribute usage to you.", "",
