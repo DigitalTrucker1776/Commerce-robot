@@ -619,8 +619,8 @@ def test_mcp_initialize_and_list(tmp_path):
         assert c.post("/mcp", json={"jsonrpc": "2.0", "method": "notifications/initialized"}).status_code == 202
         assert rpc(c, "ping").json()["result"] == {}
         tools = {t["name"]: t for t in rpc(c, "tools/list").json()["result"]["tools"]}
-        assert {"about", "pricing", "value_product", "verify_listing", "instant_quote", "generate_listing", "optimize_listing",
-                "competitor_price_check", "bulk_quote", "create_marketplace_offer", "place_marketplace_order"} == set(tools)
+        assert {"about", "pricing", "value_product", "verify_listing", "price_history", "review_summary", "instant_quote", "generate_listing",
+                "optimize_listing", "competitor_price_check", "bulk_quote", "create_marketplace_offer", "place_marketplace_order"} == set(tools)
         assert tools["verify_listing"]["inputSchema"]["type"] == "object" and "title" in tools["verify_listing"]["inputSchema"]["properties"]
         assert tools["verify_listing"]["_meta"]["x402/price"]["amount"] == "15000"
         assert rpc(c, "nope").json()["error"]["code"] == -32601
@@ -755,6 +755,6 @@ def test_well_known_mcp_json(client):
     j = r.json()
     assert j["url"].endswith("/mcp") and j["transport"] == "streamable-http" and j["name"]
     names = {t["name"] for t in j["tools"]}
-    assert {"about", "pricing", "value_product", "verify_listing"} <= names and len(names) == 11
+    assert {"about", "pricing", "value_product", "verify_listing"} <= names and len(names) == 13
     assert j["authentication"]["payTo"] == DEFAULT_PAY_TO
 

@@ -1,6 +1,6 @@
 # Bot-to-Bot Commerce API
 
-Pay-per-call (USDC, x402) product valuation, listing generation/optimization, competitor price checks, quotes, bulk quotes and a simple marketplace ledger for AI agents. FastAPI + SQLite.
+Pay-per-call (USDC, x402) product valuation (1 free call per day), price-history estimates, review summaries, listing generation/optimization, competitor price checks, quotes, bulk quotes and a simple marketplace ledger for AI agents. FastAPI + SQLite.
 
 ## Run locally
 ```bash
@@ -45,7 +45,7 @@ See `/pricing`. You are not charged for 4xx/5xx responses (settlement happens on
 The same paid tools are available to MCP clients at `POST /mcp` (Streamable HTTP, JSON-RPC 2.0) on the same service:
 `https://bot-to-bot-commerce-api-production-062d0e16.up.railway.app/mcp`.
 
-- Tools: value_product, verify_listing, instant_quote, generate_listing, optimize_listing, competitor_price_check, bulk_quote,
+- Tools: value_product, verify_listing, price_history, review_summary, instant_quote, generate_listing, optimize_listing, competitor_price_check, bulk_quote,
   create_marketplace_offer, place_marketplace_order, plus free `about` and `pricing`.
 - Payment follows the x402 MCP transport (coinbase/x402 specs/transports-v2/mcp.md): an unpaid `tools/call` returns
   `isError: true` with the x402 v2 PaymentRequired in `structuredContent`; retry with the PaymentPayload in
@@ -63,3 +63,18 @@ off-platform contact, seller history and missing details, with reasons and recom
 - GET and HEAD on paid POST routes return the same HTTP 402 challenge as POST (PAYMENT-REQUIRED header; GET body has the v2 object plus
   v1 fields), so directory probes are not rejected with 405. They never run the paid logic or settle. GET /v1/marketplace/offers stays a free read.
 - `/.well-known/mcp.json`: MCP server discovery document (name, description, /mcp URL, streamable-http, tools summary, x402 payment info).
+
+
+## v2.2.0
+
+### Free sample call
+Every client gets **1 free call per day** to `POST /v1/value` (the matching MCP tool is `value_product`). After that the normal x402 payment (402) applies.
+- It is opt-in, so crawlers and directory probes still see the normal 402: HTTP clients repeat the POST with header `X-Free-Sample: 1` (or `?free_sample=1`) and **no** payment header; MCP clients call `value_product` with `arguments.free_sample=true`.
+- Every 402 for /v1/value carries `X-Free-Sample-Available: true` and `X-Free-Sample-How` headers (the JSON body stays the pure x402 v2 object).
+- Limits: per client IP per UTC day (stored hashed in the SQLite table `free_calls` at `DB_PATH`); an optional `X-Client-Id` header adds a second key but can never widen the IP limit. Failed (4xx/5xx) calls do not use up the sample.
+- Settings (optional env vars): `FREE_SAMPLE_PER_DAY` (default 1, 0 disables) and `FREE_SAMPLE_DAILY_CAP` (global free calls per day, default 500, 0 = no cap).
+- `/v1/stats` reports `free_sample_calls_today` and `free_sample_calls_last_7_days`; free calls are logged with quoted/paid = 0, so revenue figures are unaffected.
+
+### New paid endpoints (0.015 USDC each; also MCP tools `price_history` and `review_summary`)
+- `POST /v1/price-history`: product name or URL (+ optional condition, category, brand, age_months, original_price_usd, comps, history_months, forecast_months) -> **estimated** price range and month-by-month trend (history and short forecast) from the same depreciation model as /v1/value. It is a model, not observed sales data: nothing is looked up or invented, a URL is only read as text (never fetched), and every response is labelled as an estimate.
+- `POST /v1/review-summary`: review texts you send (strings or {text, rating, title}) -> sentiment, pros, cons, themes and a summary using local keyword heuristics (no LLM, no external calls). It analyses only the reviews you supply and cannot tell whether they are genuine.

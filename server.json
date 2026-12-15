@@ -2,12 +2,12 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.DigitalTrucker1776/commerce-robot",
   "title": "Bot-to-Bot Commerce",
-  "description": "Pay-per-call commerce tools for agents: valuation, listing scam checks, pricing. x402 USDC on Base.",
+  "description": "Pay-per-call commerce tools for agents: valuation (1 free call/day), price-history estimates, review summaries, listing scam checks, pricing. x402 USDC on Base.",
   "repository": {
     "url": "https://github.com/DigitalTrucker1776/Commerce-robot",
     "source": "github"
   },
-  "version": "2.1.0",
+  "version": "2.2.0",
   "websiteUrl": "https://bot-to-bot-commerce-api-production-062d0e16.up.railway.app",
   "remotes": [
     {

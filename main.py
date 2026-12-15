@@ -8,6 +8,7 @@ Run locally:  uvicorn main:app --reload      (DEMO_MODE=true by default)
 from __future__ import annotations
 
 import base64
+import hashlib
 import hmac
 import json
 import logging
@@ -23,7 +24,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Iterator, Literal, Optional, Union
+from typing import Annotated, Any, Iterator, Literal, Optional, Union
 
 import httpx
 from fastapi import Body, FastAPI, Header, HTTPException, Query, Request
@@ -34,12 +35,14 @@ from starlette.concurrency import run_in_threadpool
 
 import listing as listing_mod
 import mcp_server
+import price_history as price_history_mod
 import pricing_tools
+import review_summary as review_mod
 import risk as risk_mod
 from valuation import ENGINE_VERSION, normalize_category, normalize_condition, value_item
 
 log = logging.getLogger("commerce")
-APP_VERSION = "2.1.1"
+APP_VERSION = "2.2.0"
 USDC_DECIMALS = 6
 MAX_BODY_BYTES = 256 * 1024
 DEFAULT_PAY_TO = "0xAC95D2e0Fdb30aD96f95DA90c02d5bfCFb8b19f9"  # owner's Base receiving address (override with PAY_TO_ADDRESS)
@@ -62,6 +65,13 @@ def _bool(v: Optional[str], default: bool) -> bool:
     return v.strip().lower() not in ("0", "false", "no", "off")
 
 
+def _int(v: Optional[str], default: int) -> int:
+    try:
+        return max(0, int(str(v).strip()))
+    except (TypeError, ValueError):
+        return default
+
+
 @dataclass
 class Settings:
     db_path: str
@@ -78,6 +88,8 @@ class Settings:
     nevermined_api_key: Optional[str] = None
     nevermined_plan_id: Optional[str] = None
     nevermined_agent_id: Optional[str] = None
+    free_sample_per_day: int = 1  # free /v1/value calls per client per UTC day (0 disables)
+    free_sample_daily_cap: int = 500  # global ceiling on free calls per UTC day (0 = no cap)
     warnings: list[str] = field(default_factory=list)
 
     @classmethod
@@ -100,6 +112,8 @@ class Settings:
             nevermined_api_key=e.get("NEVERMINED_API_KEY") or None,
             nevermined_plan_id=e.get("NEVERMINED_PLAN_ID") or None,
             nevermined_agent_id=e.get("NEVERMINED_AGENT_ID") or None,
+            free_sample_per_day=_int(e.get("FREE_SAMPLE_PER_DAY"), 1),
+            free_sample_daily_cap=_int(e.get("FREE_SAMPLE_DAILY_CAP"), 500),
         )
         for k, v in overrides.items():
             setattr(s, k, v)
@@ -151,6 +165,14 @@ ENDPOINTS: list[Endpoint] = [
              {"title": "Apple iPhone 15 Pro 256GB brand new sealed", "category": "smartphones", "brand": "Apple", "condition": "new",
               "price_usd": 220, "market_price_usd": 900, "description": "Moving overseas, must go today. Pay by Zelle or gift cards, text me on WhatsApp.",
               "payment_methods": ["zelle"], "seller_account_age_days": 3, "seller_feedback_count": 0, "photo_count": 1, "platform": "facebook"}),
+    Endpoint("POST", "/v1/price-history", 15_000, "Price history estimate",
+             "ESTIMATED price range and month-by-month price trend (past and short forecast) for a product name or URL and condition, from a transparent depreciation model. Not observed sales data.",
+             {"product": "Apple iPhone 13 128GB", "condition": "good", "age_months": 36, "original_price_usd": 799, "history_months": 12, "forecast_months": 3}),
+    Endpoint("POST", "/v1/review-summary", 15_000, "Review summary",
+             "Pros, cons, sentiment and a short summary of review texts you supply (local keyword heuristics, no LLM; optional star ratings).",
+             {"product": "Sony WH-1000XM4", "reviews": [{"text": "Great sound and the battery lasts all week.", "rating": 5},
+                                                         {"text": "Comfortable, but the price is too high.", "rating": 4},
+                                                         "Stopped charging after three months and support was slow."], "max_points": 5}),
     Endpoint("POST", "/v1/generate-listing", 20_000, "Listing generator", "Create a marketplace-ready title, bullet description, tags and suggested price.",
              {**_ITEM_EX, "platform": "ebay", "features": ["Battery health 88%"]}, aliases=("/v1/listing",)),
     Endpoint("POST", "/v1/quote", 10_000, "Instant quote", "Persisted instant-offer quote valid for a limited time, plus valuation summary.",
@@ -170,6 +192,8 @@ ENDPOINTS: list[Endpoint] = [
     Endpoint("POST", "/v1/marketplace/orders", 10_000, "Place marketplace order", "Reserve stock on an open offer and record an order (settlement of goods happens off-platform).",
              {"offer_id": "<offer id>", "buyer_id": "agent-456", "quantity": 1}),
 ]
+# Paid paths that also offer a free daily sample call (1 per client per UTC day; opt in with header X-Free-Sample: 1, or MCP argument free_sample=true).
+FREE_SAMPLE_PATHS = {"/v1/value"}
 FREE_ENDPOINTS = [
     ("GET", "/", "Service index"), ("GET", "/health", "Health check"), ("GET", "/pricing", "Pricing catalog (JSON, or HTML for browsers)"),
     ("GET", "/llms.txt", "LLM-readable catalog"), ("GET", "/.well-known/x402.json", "x402 payment discovery"),
@@ -213,6 +237,7 @@ CREATE TABLE IF NOT EXISTS usage_log (id INTEGER PRIMARY KEY AUTOINCREMENT, crea
   method TEXT NOT NULL, status_code INTEGER NOT NULL, payer TEXT, quoted_usdc_atomic INTEGER NOT NULL DEFAULT 0,
   paid_usdc_atomic INTEGER NOT NULL DEFAULT 0, payment_verified INTEGER NOT NULL DEFAULT 0, demo INTEGER NOT NULL DEFAULT 0,
   latency_ms REAL, tx_hash TEXT);
+CREATE TABLE IF NOT EXISTS free_calls (client_key TEXT NOT NULL, day TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (client_key, day));
 CREATE INDEX IF NOT EXISTS idx_usage_endpoint ON usage_log(endpoint);
 CREATE INDEX IF NOT EXISTS idx_usage_payer ON usage_log(payer);
 CREATE INDEX IF NOT EXISTS idx_offers_cat ON offers(category, status);
@@ -272,6 +297,82 @@ def record_valuation(conn: sqlite3.Connection, source: str, item: dict, v: dict)
     return vid
 
 
+# ============================================================ free sample
+def _today() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def _hash_key(kind: str, value: str) -> str:
+    """Client keys are stored hashed (no raw IPs or client ids in the database)."""
+    return kind + ":" + hashlib.sha256(("commerce-free-sample-v1|" + kind + "|" + value).encode()).hexdigest()[:24]
+
+
+def client_keys(request: Request) -> list[str]:
+    """Identity keys for the free daily sample: always the network IP (as resolved by uvicorn --proxy-headers); plus an
+    optional X-Client-Id. A caller needs ALL its keys unused, so a client id can never widen the per-IP limit."""
+    ip = (request.client.host if request.client else "") or "unknown"
+    keys = [_hash_key("ip", ip)]
+    cid = clean_payer(request.headers.get("x-client-id"))
+    if cid:
+        keys.append(_hash_key("cid", cid))
+    return keys
+
+
+def claim_free_sample(path: str, keys: list[str], per_day: int, daily_cap: int, day: Optional[str] = None) -> tuple[bool, str, str, int]:
+    """Atomically take one free call for every key. Returns (ok, reason, day, remaining_for_this_client)."""
+    day = day or _today()
+    conn = sqlite3.connect(path, timeout=10, isolation_level=None)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute("DELETE FROM free_calls WHERE day < date(?, '-7 day')", (day,))
+            g = conn.execute("SELECT count FROM free_calls WHERE client_key = '*' AND day = ?", (day,)).fetchone()
+            if daily_cap > 0 and g and g[0] >= daily_cap:
+                conn.execute("ROLLBACK")
+                return False, "global", day, 0
+            used = 0
+            for k in keys:
+                row = conn.execute("SELECT count FROM free_calls WHERE client_key = ? AND day = ?", (k, day)).fetchone()
+                if row and row[0] >= per_day:
+                    conn.execute("ROLLBACK")
+                    return False, "client", day, 0
+                used = max(used, row[0] if row else 0)
+            for k in keys + ["*"]:
+                conn.execute("INSERT INTO free_calls (client_key, day, count) VALUES (?, ?, 1)"
+                             " ON CONFLICT(client_key, day) DO UPDATE SET count = count + 1", (k, day))
+            conn.execute("COMMIT")
+            return True, "ok", day, max(per_day - used - 1, 0)
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+    finally:
+        conn.close()
+
+
+def release_free_sample(path: str, keys: list[str], day: str) -> None:
+    """Give the free call back (used when the call failed validation or errored, so a bad request never burns the sample)."""
+    try:
+        with connect(path) as c:
+            for k in keys + ["*"]:
+                c.execute("UPDATE free_calls SET count = MAX(count - 1, 0) WHERE client_key = ? AND day = ?", (k, day))
+    except Exception:
+        log.exception("failed to release free sample")
+
+
+def free_sample_info(st: "Settings", base: str = "") -> dict:
+    return {"available": st.free_sample_per_day > 0, "per_client_per_day": st.free_sample_per_day, "resets": "00:00 UTC",
+            "endpoint": f"POST {base}/v1/value", "mcp_tool": "value_product",
+            "how": "HTTP: repeat the same POST with header 'X-Free-Sample: 1' (no payment header). MCP: call value_product with arguments.free_sample=true. "
+                   "Opt-in so crawlers and probes still see the normal 402. After the daily sample is used, the normal x402 payment applies.",
+            "limits": "Keyed by network IP (and X-Client-Id if sent); a global daily cap protects the service. Failed (4xx/5xx) calls do not use up the sample."}
+
+
+def free_denied_message(ep: "Endpoint", why: str) -> str:
+    if why == "global":
+        return f"Today's free samples for {ep.path} are used up service-wide; payment of {ep.price_usdc} USDC is required (free samples reset at 00:00 UTC)."
+    return f"The free daily sample for {ep.path} was already used by this client; payment of {ep.price_usdc} USDC is required (resets at 00:00 UTC)."
+
+
 # ================================================================ models
 class Comp(BaseModel):
     price: float = Field(gt=0, le=10_000_000)
@@ -305,6 +406,13 @@ class Item(BaseModel):
 
     def comps_list(self) -> list[dict]:
         return [c.model_dump() for c in self.comps]
+
+
+class ValueRequest(Item):
+    free_sample: bool = Field(False, description="Claim today's free sample call (1 per client per UTC day) instead of paying. HTTP clients may send header 'X-Free-Sample: 1' instead.")
+
+    def item_dict(self) -> dict:
+        return self.model_dump(exclude={"comps", "free_sample"})
 
 
 class ListingRequest(Item):
@@ -408,6 +516,46 @@ class VerifyListingRequest(BaseModel):
     @classmethod
     def _cond(cls, v: str) -> str:
         return normalize_condition(v)
+
+
+class PriceHistoryRequest(BaseModel):
+    product: str = Field(min_length=2, max_length=500, description="Product name (e.g. 'Apple iPhone 13 128GB') or a product page URL. A URL is only read as text; the page is never fetched.")
+    condition: str = Field("good", max_length=30)
+    category: Optional[str] = Field(None, max_length=60)
+    brand: Optional[str] = Field(None, max_length=80)
+    age_months: Optional[float] = Field(None, ge=0, le=1200, description="months since this model was released (default assumed: 24)")
+    original_price_usd: Optional[float] = Field(None, gt=0, le=10_000_000)
+    history_months: int = Field(12, ge=1, le=60)
+    forecast_months: int = Field(3, ge=0, le=12)
+    comps: list[Comp] = Field(default_factory=list, max_length=100)
+
+    @field_validator("condition")
+    @classmethod
+    def _cond(cls, v: str) -> str:
+        return normalize_condition(v)
+
+    @field_validator("product")
+    @classmethod
+    def _product(cls, v: str) -> str:
+        v = v.strip()
+        if re.match(r"^https?:", v, re.I):
+            price_history_mod.name_from_url(v)  # raises ValueError (-> 422) when no product name can be derived
+        elif len(v) < 2:
+            raise ValueError("product must be at least 2 characters")
+        return v
+
+
+class ReviewIn(BaseModel):
+    text: str = Field(min_length=1, max_length=5000)
+    rating: Optional[float] = Field(None, ge=0, le=5, description="optional star rating 0-5")
+    title: Optional[str] = Field(None, max_length=200)
+
+
+class ReviewSummaryRequest(BaseModel):
+    reviews: list[Union[ReviewIn, Annotated[str, Field(min_length=1, max_length=5000)]]] = Field(min_length=1, max_length=200,
+                                                                                               description="review texts (strings) or objects with text/rating/title")
+    product: Optional[str] = Field(None, max_length=200)
+    max_points: int = Field(5, ge=1, le=10)
 
 
 class OfferIn(BaseModel):
@@ -521,6 +669,11 @@ def challenge_response(request: Request, ep: Endpoint, error: str, legacy_v1: bo
     else:
         body = dict(v2)
         body["x402v1"] = {"x402Version": 1, "accepts": v1["accepts"]}
+    headers_extra: dict = {}
+    if ep.path in FREE_SAMPLE_PATHS and st.free_sample_per_day > 0:
+        # headers only: the JSON body must stay exactly the x402 v2 PaymentRequired object
+        headers_extra["X-Free-Sample-Available"] = "true"
+        headers_extra["X-Free-Sample-How"] = "repeat this POST with header X-Free-Sample: 1 and no payment header (1 free call per client per UTC day); MCP: value_product free_sample=true"
     if st.demo_mode:
         body["demo_mode"] = {"enabled": True, "how": "Send header 'X-Demo-Payment: any-value' (and optionally 'X-Payer: <wallet>') to simulate payment. No funds move."}
     headers = {
@@ -529,6 +682,7 @@ def challenge_response(request: Request, ep: Endpoint, error: str, legacy_v1: bo
         "X-Payment-Network": st.network, "X-Payment-Asset": st.asset, "X-Pay-To": st.pay_to,
         "Link": '</.well-known/x402.json>; rel="payment-info", </pricing>; rel="describedby"', "Cache-Control": "no-store",
     }
+    headers.update(headers_extra)
     if payment_response is not None and not legacy_v1:
         headers["PAYMENT-RESPONSE"] = b64json(payment_response)
     return JSONResponse(body, status_code=402, headers=headers)
@@ -592,6 +746,10 @@ class PaymentState:
     requirements: Optional[dict] = None
     tx_hash: Optional[str] = None
     version: int = 1
+    free: bool = False
+    free_keys: list = field(default_factory=list)
+    free_day: str = ""
+    free_remaining: int = 0
 
 
 # ============================================================== usage log
@@ -639,7 +797,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             "requirements (x402 v2: base64 PaymentRequired in the PAYMENT-REQUIRED header, USDC on Base eip155:8453), pay, then retry with the "
             "PAYMENT-SIGNATURE header (legacy x402 v1 X-PAYMENT also accepted). Start with POST /v1/value (product/collectible "
             "valuation: low/mid/high value, quick-sale and list price, confidence) or POST /v1/verify-listing (scam/fraud risk score for a "
-            "listing). Other endpoints: /v1/generate-listing, "
+            "listing). New in 2.2: POST /v1/price-history (ESTIMATED price trend) and POST /v1/review-summary (pros/cons/sentiment of reviews you send). "
+            "Try /v1/value free once per day per client (header X-Free-Sample: 1). Other endpoints: /v1/generate-listing, "
             "/v1/optimize-listing, /v1/competitor-price-check, /v1/quote, /v1/bulk-quote, /v1/marketplace/offers and /v1/marketplace/orders. "
             "Valuations are heuristic estimates, not appraisals. Catalog: /llms.txt, /pricing, /.well-known/x402.json. "
             "MCP clients: the same tools are available at POST /mcp (Streamable HTTP) with x402 payment in params._meta['x402/payment'].")
@@ -707,7 +866,17 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             sig_hdr = request.headers.get("payment-signature")
             x_pay = request.headers.get("x-payment")
             raw = sig_hdr or x_pay
-            if st.demo_mode:
+            if (ep.path in FREE_SAMPLE_PATHS and not raw and st.free_sample_per_day > 0 and not (st.demo_mode and request.headers.get("x-demo-payment"))
+                    and (_bool(request.headers.get("x-free-sample"), False) or _bool(request.query_params.get("free_sample"), False))):
+                keys = client_keys(request)
+                ok, why, day, remaining = await run_in_threadpool(claim_free_sample, st.db_path, keys, st.free_sample_per_day, st.free_sample_daily_cap)
+                if ok:
+                    pay.free, pay.free_keys, pay.free_day, pay.free_remaining = True, keys, day, remaining
+                else:
+                    response = challenge_response(request, ep, free_denied_message(ep, why))
+            if pay.free or response is not None:
+                pass
+            elif st.demo_mode:
                 demo_hdr = request.headers.get("x-demo-payment")
                 if demo_hdr or raw:
                     pay.verified, pay.demo = True, True
@@ -752,7 +921,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                                 (pay.payload.get("payload") or {}).get("authorization", {}).get("from")) or pay.payer
                         else:
                             response = challenge_response(request, ep, res.get("invalidReason") or "payment invalid", legacy_v1=legacy)
-            if not pay.verified and response is None:
+            if not pay.verified and not pay.free and response is None:
                 response = challenge_response(request, ep, "PAYMENT-SIGNATURE header is required")
 
         paid = 0
@@ -762,6 +931,13 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             except Exception:
                 log.exception("unhandled error")
                 response = JSONResponse({"error": "internal server error"}, status_code=500)
+            if pay.free:
+                if response.status_code >= 400:  # a failed call never uses up the sample
+                    await run_in_threadpool(release_free_sample, st.db_path, pay.free_keys, pay.free_day)
+                    pay.free = False
+                else:
+                    response.headers["X-Free-Sample"] = "used"
+                    response.headers["X-Free-Sample-Remaining"] = str(pay.free_remaining)
             if ep and pay.verified and response.status_code < 400:
                 if pay.demo:
                     paid = ep.price_micro
@@ -789,7 +965,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
         route = request.scope.get("route")
         label = ep.path if ep else (getattr(route, "path", None) or "(unmatched)")
-        await run_in_threadpool(log_usage, st.db_path, label, method, response.status_code, pay.payer, quoted, paid, pay.verified,
+        await run_in_threadpool(log_usage, st.db_path, label, method, response.status_code, pay.payer, 0 if pay.free else quoted, paid, pay.verified,
                                 pay.demo, (time.perf_counter() - start) * 1000, pay.tx_hash)
         return response
 
@@ -835,6 +1011,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                            "price_usdc": e.price_usdc, "price_atomic": str(e.price_micro), "aliases": list(e.aliases), "example_request": e.example}
                           for e in ENDPOINTS],
             "free_endpoints": [{"method": m, "path": p, "description": d} for m, p, d in FREE_ENDPOINTS],
+            "free_sample": free_sample_info(s, b),
             "note": "Prices are per successful call. Calls that fail validation (4xx/5xx) are not charged.",
         }
 
@@ -848,7 +1025,9 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                     f"<h1>Bot-to-Bot Commerce API - Pricing</h1><p>Pay per call in USDC on {cat['network']} via x402. Machine-readable: "
                     f"<a href='/.well-known/x402.json'>/.well-known/x402.json</a> | <a href='/llms.txt'>/llms.txt</a></p>"
                     f"<table border='1' cellpadding='6' cellspacing='0'><tr><th>Method</th><th>Path</th><th>Name</th><th>USDC</th><th>Description</th></tr>{rows}</table>"
-                    f"<p>Free: health, pricing, discovery files, stats(admin), marketplace browsing and lookups.</p></body></html>")
+                    f"<p>Free: health, pricing, discovery files, stats(admin), marketplace browsing and lookups.</p>"
+                    f"<p><b>Free sample:</b> {cat['free_sample']['per_client_per_day']} free call per client per day to <code>POST /v1/value</code> "
+                    f"(send header <code>X-Free-Sample: 1</code>; MCP tool value_product with <code>free_sample=true</code>). After that the normal x402 payment applies.</p></body></html>")
             return HTMLResponse(html)
         return cat
 
@@ -867,6 +1046,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 "asset": s.asset, "payTo": s.pay_to, "facilitator": s.facilitator_url, "demo_mode": s.demo_mode,
                 "payment_headers": {"v2": "PAYMENT-SIGNATURE", "v1": "X-PAYMENT"},
                 "mcp": {"url": b + "/mcp", "transport": "streamable-http", "x402": "params._meta['x402/payment'] (x402 v2 MCP transport)"},
+                "free_sample": free_sample_info(s, b),
                 "resources": resources}
 
     @app.get("/.well-known/x402", tags=["free"])
@@ -884,11 +1064,13 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         tools = [{"name": "about", "description": "Free. What this server does and how x402 payment works over MCP.", "free": True},
                  {"name": "pricing", "description": "Free. Every paid tool with its USDC price.", "free": True}]
         tools += [{"name": name_for[e.path], "description": e.description, "free": False, "price_usdc": e.price_usdc,
-                   "http_equivalent": f"{e.method} {b}{e.path}"} for e in ENDPOINTS if e.path in name_for]
+                   "http_equivalent": f"{e.method} {b}{e.path}",
+                   **({"free_sample": "1 free call per client per day: set arguments.free_sample=true"} if e.path in FREE_SAMPLE_PATHS and s.free_sample_per_day > 0 else {})}
+                  for e in ENDPOINTS if e.path in name_for]
         return {
             "name": "bot-to-bot-commerce", "title": SERVICE_NAME, "version": APP_VERSION,
-            "description": "Pay-per-call e-commerce tools for AI agents: product valuation, listing scam-risk checks, listing generation and "
-                           "optimization, competitor price checks, instant and bulk quotes, and a marketplace ledger. Paid tools use x402 (USDC on Base).",
+            "description": "Pay-per-call e-commerce tools for AI agents: product valuation (1 free call per day), listing scam-risk checks, price-history estimates, review summaries, "
+                           "listing generation and optimization, competitor price checks, instant and bulk quotes, and a marketplace ledger. Paid tools use x402 (USDC on Base).",
             "url": b + "/mcp", "mcp_endpoint": b + "/mcp", "transport": "streamable-http", "transports": ["streamable-http"],
             "protocolVersions": mcp_server.PROTOCOL_VERSIONS,
             "server": {"name": "bot-to-bot-commerce", "version": APP_VERSION, "homepage": b, "repository": "https://github.com/DigitalTrucker1776/Commerce-robot",
@@ -896,6 +1078,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             "authentication": {"type": "x402", "required_for": "paid tools", "x402Version": 2, "network": s.network_v2, "asset": s.asset,
                                "currency": "USDC", "payTo": s.pay_to,
                                "how": "An unpaid tools/call returns isError with an x402 v2 PaymentRequired object; retry with the PaymentPayload in params._meta['x402/payment']."},
+            "free_sample": free_sample_info(s, b),
             "tools": tools, "documentation": {"llms_txt": b + "/llms.txt", "openapi": b + "/openapi.json", "pricing": b + "/pricing",
                                                "server_json": "https://github.com/DigitalTrucker1776/Commerce-robot/blob/main/server.json"},
         }
@@ -915,7 +1098,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                              "status": "metadata-only: verification hook not enabled in this build"})
         return {
             "schema_version": "1.0", "name": "Bot-to-Bot Commerce API", "version": APP_VERSION,
-            "description": "Product valuation, listing generation/optimization, competitor price checks, instant and bulk quotes, and a marketplace ledger for AI agents. Pay per call in USDC (x402).",
+            "description": "Product valuation (1 free call per day), price-history estimates, review summaries, listing scam checks, listing generation/optimization, competitor price checks, instant and bulk quotes, and a marketplace ledger for AI agents. Pay per call in USDC (x402).",
+            "free_sample": free_sample_info(s, b),
             "url": b, "mcp": {"url": b + "/mcp", "transport": "streamable-http", "payment": "x402 v2 via params._meta['x402/payment']"},
             "documentation": b + "/docs", "openapi": b + "/openapi.json", "llms_txt": b + "/llms.txt", "pricing": b + "/pricing",
             "payment": payments, "demo_mode": s.demo_mode,
@@ -936,12 +1120,13 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                "- Amounts ('amount' in v2, 'maxAmountRequired' in v1) are USDC base units (6 decimals): 10000 = 0.01 USDC.",
                "- You are only charged for successful (2xx) responses.",
                f"- Demo mode: {'ON - send header X-Demo-Payment: test to simulate payment (no funds move)' if s.demo_mode else 'OFF - real payments verified via facilitator'}",
-               "- Optional header X-Payer: <wallet id> lets us attribute usage to you.", "",
+               "- Optional header X-Payer: <wallet id> lets us attribute usage to you.",
+               f"- FREE SAMPLE: {s.free_sample_per_day} free call per client per day to POST /v1/value. Send header 'X-Free-Sample: 1' (no payment header); MCP: value_product with free_sample=true. After that the normal 402 applies." if s.free_sample_per_day > 0 else "- Free sample: disabled.", "",
                "## Discovery", f"- Pricing JSON/HTML: {b}/pricing", f"- x402 manifest: {b}/.well-known/x402.json",
                f"- Agent manifest: {b}/.well-known/agent.json", f"- OpenAPI: {b}/openapi.json", f"- Health: {b}/health", "",
                "## MCP server", f"- URL: {b}/mcp (Streamable HTTP, JSON-RPC 2.0; add it as a remote MCP server)",
                f"- MCP discovery: {b}/.well-known/mcp.json",
-               "- Same tools as the paid endpoints (value_product, verify_listing, instant_quote, generate_listing, optimize_listing, competitor_price_check, bulk_quote, create_marketplace_offer, place_marketplace_order) plus free 'about' and 'pricing'.",
+               "- Same tools as the paid endpoints (value_product [1 free call/day: free_sample=true], verify_listing, price_history, review_summary, instant_quote, generate_listing, optimize_listing, competitor_price_check, bulk_quote, create_marketplace_offer, place_marketplace_order) plus free 'about' and 'pricing'.",
                "- Payment (x402 MCP transport): an unpaid tools/call returns isError with the x402 v2 PaymentRequired in structuredContent; retry with the PaymentPayload in params._meta['x402/payment']; the receipt is in result._meta['x402/payment-response'].",
                "", "## Paid endpoints", ""]
         for e in ENDPOINTS:
@@ -949,6 +1134,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                     f"Example: curl -X {e.method} {b}{e.path} -H 'Content-Type: application/json' -H 'X-Payer: <your-wallet>' -d '{json.dumps(e.example)}'", ""]
         out += ["## Free endpoints", ""] + [f"- {m} {p} - {d}" for m, p, d in FREE_ENDPOINTS]
         out += ["", "## Notes", "- Valuations are heuristic estimates, not appraisals. Supply 'comps' (comparable sold/asking prices) for better accuracy.",
+                "- /v1/price-history is a MODEL-BASED ESTIMATE of price range and trend, not observed sales data. /v1/review-summary analyses only the reviews you send, with local keyword heuristics (no LLM).",
                 "- Marketplace endpoints are a ledger of offers/orders; payment for goods is arranged between the parties off-platform."]
         return "\n".join(out) + "\n"
 
@@ -965,6 +1151,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             gated = one("SELECT COUNT(*) FROM usage_log WHERE quoted_usdc_atomic > 0")
             rev = one("SELECT COALESCE(SUM(paid_usdc_atomic),0) FROM usage_log")
             rev_real = one("SELECT COALESCE(SUM(paid_usdc_atomic),0) FROM usage_log WHERE demo = 0")
+            free_total = one("SELECT COALESCE(SUM(count),0) FROM free_calls WHERE client_key = '*'")
+            free_today = one("SELECT COALESCE(SUM(count),0) FROM free_calls WHERE client_key = '*' AND day = ?", (_today(),))
             payers = one("SELECT COUNT(DISTINCT payer) FROM usage_log WHERE payer IS NOT NULL")
             paying = one("SELECT COUNT(DISTINCT payer) FROM usage_log WHERE payer IS NOT NULL AND paid_usdc_atomic > 0")
             paid_with_payer = one("SELECT COUNT(*) FROM usage_log WHERE payer IS NOT NULL AND paid_usdc_atomic > 0")
@@ -987,6 +1175,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             "revenue_by_endpoint": by_ep, "unique_payers": payers, "unique_paying_payers": paying,
             "calls_per_payer": round(paid_with_payer / paying, 3) if paying else None,
             "top_payers": [{"payer": t["payer"], "paid_calls": t["paid_calls"], "spend_usdc": atomic_to_usdc(t["spend_atomic"])} for t in top],
+            "free_sample_calls_last_7_days": free_total, "free_sample_calls_today": free_today,
             "demo_mode": s.demo_mode,
             "definitions": {"conversion_rate": "paid_calls / (paid_calls + challenges_402)", "calls_per_payer": "paid calls with a payer id / unique paying payers",
                             "total_revenue_usdc": "sum of paid calls (includes demo-mode simulated payments; see real_revenue_usdc)"},
@@ -995,7 +1184,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     # ------------------------------------------------------- paid routes
     @app.post("/v1/value", tags=["paid"])
     @app.post("/v1/valuation", include_in_schema=False)
-    def value(req: Item, request: Request):
+    def value(req: ValueRequest, request: Request):
         v = value_item(req.item_dict(), req.comps_list() or None)
         with db(request) as c:
             vid = record_valuation(c, "value", req.item_dict(), v)
@@ -1006,6 +1195,21 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         data = req.model_dump()
         data["comps"] = [c.model_dump() for c in req.comps]
         return {"title": req.title, "platform": req.platform, **risk_mod.assess(data)}
+
+    @app.post("/v1/price-history", tags=["paid"])
+    def price_history(req: PriceHistoryRequest, request: Request):
+        data = req.model_dump()
+        data["comps"] = req.comps_list() if hasattr(req, "comps_list") else [c.model_dump() for c in req.comps]
+        try:
+            return price_history_mod.estimate(data)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc))
+
+    @app.post("/v1/review-summary", tags=["paid"])
+    def review_summary(req: ReviewSummaryRequest, request: Request):
+        data = {"product": req.product, "max_points": req.max_points,
+                "reviews": [r if isinstance(r, str) else r.model_dump() for r in req.reviews]}
+        return review_mod.summarize(data)
 
     @app.post("/v1/generate-listing", tags=["paid"])
     @app.post("/v1/listing", include_in_schema=False)
