@@ -378,18 +378,57 @@ def base_url(request: Request) -> str:
     return st.public_base_url or str(request.base_url).rstrip("/")
 
 
+def _json_type(v) -> str:
+    if isinstance(v, bool):
+        return "boolean"
+    if isinstance(v, (int, float)):
+        return "number"
+    if isinstance(v, list):
+        return "array"
+    if isinstance(v, dict):
+        return "object"
+    return "string"
+
+
+def output_schema(ep: Endpoint) -> dict:
+    """x402 v1 Bazaar discovery block (outputSchema.input/output) so indexers (Coinbase Bazaar, PayAI, x402scan,
+    x402-list) and agents can see how to call the endpoint before paying. Example values come from the pricing table."""
+    body_fields = {k: {"type": _json_type(v), "description": f"example: {json.dumps(v)[:80]}"} for k, v in ep.example.items()}
+    return {
+        "input": {"type": "http", "method": ep.method, "discoverable": True, "bodyType": "json", "bodyFields": body_fields,
+                  "example": ep.example},
+        "output": {"type": "json", "description": ep.description, "contentType": "application/json"},
+    }
+
+
 def accept_entry(st: Settings, ep: Endpoint, resource: str) -> dict:
     return {
         "scheme": "exact", "network": st.network, "maxAmountRequired": str(ep.price_micro), "resource": resource,
         "description": f"{ep.name}: {ep.description}", "mimeType": "application/json", "payTo": st.pay_to,
         "maxTimeoutSeconds": 60, "asset": st.asset, "extra": {"name": st.asset_name, "version": st.asset_version},
+        "outputSchema": output_schema(ep),
     }
+
+
+def bazaar_extension(ep: Endpoint) -> dict:
+    """x402 'bazaar' discovery extension (info + JSON schema), as read by x402scan / CDP Bazaar / PayAI indexers."""
+    body_schema = {"type": "object", "properties": {k: {"type": _json_type(v)} for k, v in ep.example.items()}}
+    return {"info": {"input": {"type": "http", "method": ep.method, "bodyType": "json", "body": ep.example},
+                     "output": {"type": "json", "example": {"note": ep.description}}},
+            "schema": {"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object",
+                       "properties": {"input": {"type": "object", "properties": {
+                           "type": {"type": "string", "const": "http"}, "method": {"type": "string", "enum": [ep.method]},
+                           "bodyType": {"type": "string", "enum": ["json"]}, "body": body_schema},
+                           "required": ["type", "bodyType", "body"], "additionalProperties": False},
+                           "output": {"type": "object", "properties": {"type": {"type": "string"}, "example": {"type": "object"}}, "required": ["type"]}},
+                       "required": ["input"]}}
 
 
 def challenge_response(request: Request, ep: Endpoint, error: str) -> JSONResponse:
     st: Settings = request.app.state.settings
     resource = base_url(request) + request.url.path
-    body = {"x402Version": 1, "error": error, "accepts": [accept_entry(st, ep, resource)]}
+    body = {"x402Version": 1, "error": error, "accepts": [accept_entry(st, ep, resource)],
+            "extensions": {"bazaar": bazaar_extension(ep)}}
     if st.demo_mode:
         body["demo_mode"] = {"enabled": True, "how": "Send header 'X-Demo-Payment: any-value' (and optionally 'X-Payer: <wallet>') to simulate payment. No funds move."}
     headers = {
@@ -473,6 +512,41 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         description="Pay-per-call product valuation, listing, pricing-intelligence and marketplace services for AI agents (x402 / USDC).")
     app.state.settings = st
     app.state.facilitator = HttpFacilitator(st)
+
+    def custom_openapi():
+        """OpenAPI enriched for x402 indexers (x402scan 'Become Discoverable' spec): info.x-guidance, optional
+        contact email (CONTACT_EMAIL env, omitted if unset), x-payment-info + 402 response on paid operations,
+        security [] on free operations."""
+        if app.openapi_schema:
+            return app.openapi_schema
+        from fastapi.openapi.utils import get_openapi
+        schema = get_openapi(title=app.title, version=app.version, description=app.description, routes=app.routes)
+        info = schema.setdefault("info", {})
+        info["x-guidance"] = (
+            "Pay-per-call e-commerce intelligence for AI agents. POST JSON to a paid endpoint, receive HTTP 402 with x402 payment "
+            "requirements (USDC on Base), pay, then retry with the X-PAYMENT header. Start with POST /v1/value (product/collectible "
+            "valuation: low/mid/high value, quick-sale and list price, confidence). Other endpoints: /v1/generate-listing, "
+            "/v1/optimize-listing, /v1/competitor-price-check, /v1/quote, /v1/bulk-quote, /v1/marketplace/offers and /v1/marketplace/orders. "
+            "Valuations are heuristic estimates, not appraisals. Catalog: /llms.txt, /pricing, /.well-known/x402.json.")
+        contact = os.environ.get("CONTACT_EMAIL", "").strip()
+        if contact:
+            info["contact"] = {"email": contact}
+        by_path = {e.path: e for e in ENDPOINTS}
+        for path, ops in schema.get("paths", {}).items():
+            for method, op in ops.items():
+                ep = by_path.get(path)
+                if ep and method.upper() == ep.method:
+                    op["x-payment-info"] = {"price": {"mode": "fixed", "currency": "USD", "amount": f"{Decimal(ep.price_micro) / Decimal(10 ** USDC_DECIMALS):.6f}"},
+                                            "protocols": [{"x402": {}}]}
+                    op["summary"] = ep.name
+                    op["description"] = ep.description
+                    op.setdefault("responses", {})["402"] = {"description": "Payment Required (x402 payment requirements in body)"}
+                elif isinstance(op, dict) and "responses" in op:
+                    op["security"] = []
+        app.openapi_schema = schema
+        return schema
+
+    app.openapi = custom_openapi
     app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"],
                        expose_headers=["X-PAYMENT-RESPONSE", "X-Price-USDC", "X-Payment-Mode"])
 

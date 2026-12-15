@@ -408,3 +408,23 @@ def test_settings_validation(tmp_path):
     assert any("DEMO_MODE=true" in w for w in s.warnings)
     s2 = Settings.from_env(db_path=str(tmp_path / "x.db"), demo_mode=False)
     assert any("testnet" in w for w in s2.warnings) and any("ADMIN_API_KEY" in w for w in s2.warnings)
+
+def test_discovery_metadata_for_indexers(client, monkeypatch):
+    monkeypatch.setenv("CONTACT_EMAIL", "ops@example.com")
+    r = client.post("/v1/value", json={})
+    assert r.status_code == 402
+    acc = r.json()["accepts"][0]
+    inp = acc["outputSchema"]["input"]
+    assert inp["type"] == "http" and inp["method"] == "POST" and inp["discoverable"] is True
+    assert r.json()["extensions"]["bazaar"]["info"]["input"]["body"]["title"]
+    assert "title" in inp["bodyFields"] and acc["outputSchema"]["output"]["type"] == "json"
+    spec = client.get("/openapi.json").json()
+    assert spec["info"]["x-guidance"] and spec["info"]["contact"]["email"] == "ops@example.com"
+    op = spec["paths"]["/v1/value"]["post"]
+    assert op["x-payment-info"]["price"] == {"mode": "fixed", "currency": "USD", "amount": "0.010000"}
+    assert op["x-payment-info"]["protocols"] == [{"x402": {}}] and "402" in op["responses"]
+    assert spec["paths"]["/health"]["get"]["security"] == []
+    assert "x-payment-info" not in spec["paths"]["/health"]["get"]
+    m = client.get("/.well-known/x402.json").json()
+    assert m["resources"][0]["accepts"][0]["outputSchema"]["input"]["discoverable"] is True
+
