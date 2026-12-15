@@ -1,0 +1,29 @@
+app = "bot-to-bot-commerce-api"
+primary_region = "iad"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  DEMO_MODE = "false"
+  DB_PATH = "/data/commerce.db"
+  PAY_TO_ADDRESS = "0xAC95D2e0Fdb30aD96f95DA90c02d5bfCFb8b19f9"
+  X402_NETWORK = "base"
+
+[mounts]
+  source = "commerce_data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 8000
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    grace_period = "10s"
+    interval = "30s"
+    method = "GET"
+    timeout = "5s"
+    path = "/health"
