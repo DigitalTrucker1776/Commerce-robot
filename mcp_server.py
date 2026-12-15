@@ -7,6 +7,7 @@ Paid tools follow the x402 MCP transport spec (coinbase/x402 specs/transports-v2
   * the server verifies with the facilitator, runs the tool, settles, and returns the settlement receipt in
     result._meta["x402/payment-response"]. Failed tools are never settled (never charged).
 Free tools: about, pricing.
+Free sample: value_product with arguments.free_sample=true is free once per client per UTC day (then x402 payment applies).
 """
 from __future__ import annotations
 
@@ -25,12 +26,15 @@ PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 LATEST_PROTOCOL = PROTOCOL_VERSIONS[0]
 PAYMENT_META = "x402/payment"
 PAYMENT_RESPONSE_META = "x402/payment-response"
+FREE_SAMPLE_META = "x402/free-sample"
 INTERNAL_HEADER = "x-internal-mcp-token"
 
 # path -> (tool name, request model name in main, read-only?)
 TOOL_MAP: dict[str, tuple[str, str, bool]] = {
-    "/v1/value": ("value_product", "Item", True),
+    "/v1/value": ("value_product", "ValueRequest", True),
     "/v1/verify-listing": ("verify_listing", "VerifyListingRequest", True),
+    "/v1/price-history": ("price_history", "PriceHistoryRequest", True),
+    "/v1/review-summary": ("review_summary", "ReviewSummaryRequest", True),
     "/v1/quote": ("instant_quote", "QuoteRequest", True),
     "/v1/generate-listing": ("generate_listing", "ListingRequest", True),
     "/v1/optimize-listing": ("optimize_listing", "OptimizeRequest", True),
@@ -89,10 +93,11 @@ def mount(app, m) -> None:
         for name, (ep, model, ro) in paid.items():
             schema = model.model_json_schema()
             schema.pop("title", None)
+            sample = " FREE SAMPLE: set arguments.free_sample=true for 1 free call per client per day." if ep.path in m.FREE_SAMPLE_PATHS and st.free_sample_per_day > 0 else ""
             tools.append({
                 "name": name, "title": ep.name,
                 "description": f"{ep.description} Price: {ep.price_usdc} USDC per successful call, paid via x402 (USDC on Base); "
-                               f"call once without payment to get the PaymentRequired object, then retry with params._meta['{PAYMENT_META}'].",
+                               f"call once without payment to get the PaymentRequired object, then retry with params._meta['{PAYMENT_META}'].{sample}",
                 "inputSchema": schema,
                 "annotations": {"title": ep.name, "readOnlyHint": ro, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
                 "_meta": {"x402/price": {"amount": str(ep.price_micro), "price_usdc": ep.price_usdc, "asset": st.asset,
@@ -102,8 +107,9 @@ def mount(app, m) -> None:
 
     def about(base: str) -> dict:
         return {"name": m.SERVICE_NAME, "version": m.APP_VERSION,
-                "description": "Product valuation, listing scam-risk checks, listing generation/optimization, competitor price checks, "
+                "description": "Product valuation (1 free call per day), listing scam-risk checks, price-history estimates, review summaries, listing generation/optimization, competitor price checks, "
                                "instant and bulk quotes, and a marketplace ledger for AI agents. Pay per call in USDC (x402).",
+                "free_sample": m.free_sample_info(st, base),
                 "payment": {"protocol": "x402", "x402Version": 2, "transport": "MCP _meta['x402/payment'] (coinbase/x402 transports-v2/mcp)",
                             "network": st.network_v2, "asset": st.asset, "payTo": st.pay_to, "facilitator": st.facilitator_url,
                             "demo_mode": st.demo_mode},
@@ -115,7 +121,7 @@ def mount(app, m) -> None:
         return {"currency": "USDC", "network": st.network_v2, "asset": st.asset, "payTo": st.pay_to, "demo_mode": st.demo_mode,
                 "tools": [{"tool": n, "name": ep.name, "price_usdc": ep.price_usdc, "amount_atomic": str(ep.price_micro),
                            "http_equivalent": f"{ep.method} {base}{ep.path}"} for n, (ep, _, _) in paid.items()],
-                "free_tools": ["about", "pricing"]}
+                "free_tools": ["about", "pricing"], "free_sample": m.free_sample_info(st, base)}
 
     def payment_required(ep, name: str, error: str) -> dict:
         return m.payment_required_v2(st, ep, resource_url(name), error)
@@ -124,7 +130,18 @@ def mount(app, m) -> None:
         await run_in_threadpool(m.log_usage, st.db_path, ep.path, "MCP", status, payer, ep.price_micro, paid_amt, verified, demo,
                                 (time.perf_counter() - start) * 1000, tx)
 
-    async def call_paid(name: str, args: dict, meta: dict, headers: dict) -> dict:
+    async def invoke(ep, args: dict) -> tuple[int, Any]:
+        """Run the same handler the HTTP API uses (in-process, gate bypassed with a per-process secret token)."""
+        hdrs = {INTERNAL_HEADER: app.state.internal_token, "content-type": "application/json"}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://mcp.internal", timeout=60) as client:
+            r = await client.request(ep.method, ep.path, json=args, headers=hdrs)
+        try:
+            body = r.json()
+        except Exception:
+            body = {"raw": r.text[:2000]}
+        return r.status_code, body
+
+    async def call_paid(name: str, args: dict, meta: dict, headers: dict, keys: list) -> dict:
         start = time.perf_counter()
         ep, model, _ = paid[name]
         try:
@@ -138,6 +155,17 @@ def mount(app, m) -> None:
                 payment = m.decode_payment_header(payment)
             except Exception:
                 payment = {"_invalid": True}
+        if (ep.path in m.FREE_SAMPLE_PATHS and args.get("free_sample") is True and payment is None and st.free_sample_per_day > 0):
+            ok, why, day, remaining = await run_in_threadpool(m.claim_free_sample, st.db_path, keys, st.free_sample_per_day, st.free_sample_daily_cap)
+            if not ok:
+                await log(ep, 402, payer, 0, False, False, start, None)
+                return _text_result(payment_required(ep, name, m.free_denied_message(ep, why)), is_error=True)
+            status, body = await invoke(ep, args)
+            if status >= 400:  # failed calls never use up the sample
+                await run_in_threadpool(m.release_free_sample, st.db_path, keys, day)
+                return _text_result({"error": "tool failed (free sample not used)", "status": status, "details": body}, is_error=True)
+            await run_in_threadpool(m.log_usage, st.db_path, ep.path, "MCP", 200, payer, 0, 0, False, False, (time.perf_counter() - start) * 1000, None)
+            return _text_result(body, meta={FREE_SAMPLE_META: {"used": True, "remaining_today": remaining, "price_usdc_when_paid": ep.price_usdc}})
         demo = False
         payload = requirements = None
         version = 2
@@ -175,17 +203,10 @@ def mount(app, m) -> None:
                 return _text_result(payment_required(ep, name, res.get("invalidReason") or "payment invalid"), is_error=True)
             payer = m.clean_payer(res.get("payer")) or m.clean_payer(((payload.get("payload") or {}).get("authorization") or {}).get("from")) or payer
 
-        # run the same handler the HTTP API uses (in-process, gate bypassed with a per-process secret token)
-        hdrs = {INTERNAL_HEADER: app.state.internal_token, "content-type": "application/json"}
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://mcp.internal", timeout=60) as client:
-            r = await client.request(ep.method, ep.path, json=args, headers=hdrs)
-        try:
-            body = r.json()
-        except Exception:
-            body = {"raw": r.text[:2000]}
-        if r.status_code >= 400:
-            await log(ep, r.status_code, payer, 0, not demo and payload is not None, demo, start, None)
-            return _text_result({"error": "tool failed (not charged)", "status": r.status_code, "details": body}, is_error=True)
+        status, body = await invoke(ep, args)
+        if status >= 400:
+            await log(ep, status, payer, 0, not demo and payload is not None, demo, start, None)
+            return _text_result({"error": "tool failed (not charged)", "status": status, "details": body}, is_error=True)
         if demo:
             await log(ep, 200, payer, ep.price_micro, True, True, start, None)
             return _text_result(body, meta={PAYMENT_RESPONSE_META: {"success": True, "transaction": "", "network": st.network_v2,
@@ -222,7 +243,7 @@ def mount(app, m) -> None:
                 "protocolVersion": want if want in PROTOCOL_VERSIONS else LATEST_PROTOCOL,
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": "bot-to-bot-commerce", "title": m.SERVICE_NAME, "version": m.APP_VERSION, "websiteUrl": base},
-                "instructions": ("E-commerce tools for agents: value_product, verify_listing (scam-risk check), instant_quote, generate_listing, "
+                "instructions": ("E-commerce tools for agents: value_product (1 free call per day: free_sample=true), verify_listing (scam-risk check), price_history (estimate), review_summary, instant_quote, generate_listing, "
                                  "optimize_listing, competitor_price_check, bulk_quote, marketplace offers/orders. Paid tools use x402: an unpaid call "
                                  "returns isError with an x402 v2 PaymentRequired object (USDC on Base); sign it and retry with the PaymentPayload in "
                                  "params._meta['x402/payment']. The receipt comes back in result._meta['x402/payment-response']. "
@@ -247,7 +268,7 @@ def mount(app, m) -> None:
                 return _rpc_result(mid, _text_result(pricing(base)))
             if name not in paid:
                 return _rpc_error(mid, -32602, f"Unknown tool: {name}")
-            return _rpc_result(mid, await call_paid(name, args, meta, dict(request.headers)))
+            return _rpc_result(mid, await call_paid(name, args, meta, dict(request.headers), m.client_keys(request)))
         return _rpc_error(mid, -32601, f"Method not found: {method}")
 
     @app.post("/mcp", tags=["mcp"], summary="MCP Streamable HTTP endpoint (JSON-RPC 2.0)")
