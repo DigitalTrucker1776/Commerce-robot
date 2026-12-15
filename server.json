@@ -1,0 +1,29 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.DigitalTrucker1776/commerce-robot",
+  "title": "Bot-to-Bot Commerce",
+  "description": "Pay-per-call commerce tools for agents: valuation, listing scam checks, pricing. x402 USDC on Base.",
+  "repository": {
+    "url": "https://github.com/DigitalTrucker1776/Commerce-robot",
+    "source": "github"
+  },
+  "version": "2.1.0",
+  "websiteUrl": "https://bot-to-bot-commerce-api-production-062d0e16.up.railway.app",
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://bot-to-bot-commerce-api-production-062d0e16.up.railway.app/mcp"
+    }
+  ],
+  "_meta": {
+    "io.modelcontextprotocol.registry/publisher-provided": {
+      "payment": {
+        "protocol": "x402",
+        "x402Version": 2,
+        "network": "eip155:8453",
+        "asset": "USDC",
+        "meta_key": "x402/payment"
+      }
+    }
+  }
+}

@@ -13,7 +13,9 @@ import json
 import logging
 import os
 import re
+import secrets
 import sqlite3
+import sys
 import time
 import uuid
 from contextlib import asynccontextmanager, contextmanager
@@ -31,11 +33,13 @@ from pydantic import BaseModel, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
 import listing as listing_mod
+import mcp_server
 import pricing_tools
+import risk as risk_mod
 from valuation import ENGINE_VERSION, normalize_category, normalize_condition, value_item
 
 log = logging.getLogger("commerce")
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.1.1"
 USDC_DECIMALS = 6
 MAX_BODY_BYTES = 256 * 1024
 DEFAULT_PAY_TO = "0xAC95D2e0Fdb30aD96f95DA90c02d5bfCFb8b19f9"  # owner's Base receiving address (override with PAY_TO_ADDRESS)
@@ -46,7 +50,7 @@ ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 CAIP2_BY_NETWORK = {"base": "eip155:8453", "base-sepolia": "eip155:84532"}
 NETWORK_BY_CAIP2 = {v: k for k, v in CAIP2_BY_NETWORK.items()}
 SERVICE_NAME = "Bot-to-Bot Commerce API"  # x402 v2 resource.serviceName (<= 32 printable ASCII chars)
-SERVICE_TAGS = ["ecommerce", "valuation", "pricing", "listings", "marketplace"]
+SERVICE_TAGS = ["ecommerce", "valuation", "pricing", "fraud-detection", "marketplace"]
 MAX_TIMEOUT_SECONDS = 60
 FAVICON_ICO = base64.b64decode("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")
 
@@ -142,6 +146,11 @@ _ITEM_EX = {"title": "Apple iPhone 13 128GB", "category": "smartphones", "brand"
 ENDPOINTS: list[Endpoint] = [
     Endpoint("POST", "/v1/value", 10_000, "Product valuation", "Low/mid/high value, quick-sale price, optimal list price, confidence and itemized factors.",
              {**_ITEM_EX, "comps": [{"price": 310, "sold": True, "days_ago": 12}]}, aliases=("/v1/valuation",)),
+    Endpoint("POST", "/v1/verify-listing", 15_000, "Listing scam-risk check",
+             "Fraud/scam risk score (0-100) for a marketplace listing: price-vs-market anomaly, red-flag phrases, risky payment methods, off-platform contact, seller history and missing details, with reasons and next steps.",
+             {"title": "Apple iPhone 15 Pro 256GB brand new sealed", "category": "smartphones", "brand": "Apple", "condition": "new",
+              "price_usd": 220, "market_price_usd": 900, "description": "Moving overseas, must go today. Pay by Zelle or gift cards, text me on WhatsApp.",
+              "payment_methods": ["zelle"], "seller_account_age_days": 3, "seller_feedback_count": 0, "photo_count": 1, "platform": "facebook"}),
     Endpoint("POST", "/v1/generate-listing", 20_000, "Listing generator", "Create a marketplace-ready title, bullet description, tags and suggested price.",
              {**_ITEM_EX, "platform": "ebay", "features": ["Battery health 88%"]}, aliases=("/v1/listing",)),
     Endpoint("POST", "/v1/quote", 10_000, "Instant quote", "Persisted instant-offer quote valid for a limited time, plus valuation summary.",
@@ -165,7 +174,7 @@ FREE_ENDPOINTS = [
     ("GET", "/", "Service index"), ("GET", "/health", "Health check"), ("GET", "/pricing", "Pricing catalog (JSON, or HTML for browsers)"),
     ("GET", "/llms.txt", "LLM-readable catalog"), ("GET", "/.well-known/x402.json", "x402 payment discovery"),
     ("GET", "/.well-known/x402", "x402scan discovery fan-out"), ("GET", "/favicon.ico", "Icon"),
-    ("GET", "/.well-known/agent.json", "Agent discovery manifest"), ("GET", "/v1/stats", "Usage & revenue stats (X-Admin-Key if ADMIN_API_KEY set)"),
+    ("GET", "/.well-known/agent.json", "Agent discovery manifest"), ("GET", "/.well-known/mcp.json", "MCP server discovery (for MCP directories such as mcpub.dev)"), ("POST", "/mcp", "MCP server (Streamable HTTP); paid tools use x402 via _meta"), ("GET", "/v1/stats", "Usage & revenue stats (X-Admin-Key if ADMIN_API_KEY set)"),
     ("GET", "/v1/marketplace/offers", "Browse open marketplace offers"), ("GET", "/v1/marketplace/orders/{order_id}", "Fetch an order"),
     ("GET", "/v1/quotes/{quote_id}", "Fetch a quote"), ("GET", "/v1/bulk-quotes/{quote_id}", "Fetch a bulk quote"),
     ("GET", "/v1/listings/{listing_id}", "Fetch a generated listing"),
@@ -175,6 +184,14 @@ for _e in ENDPOINTS:
     PRICE_BY_ROUTE[(_e.method, _e.path)] = _e
     for _a in _e.aliases:
         PRICE_BY_ROUTE[(_e.method, _a)] = _e
+
+# Paths that are legitimately free to read with GET (directories check these and expect 200).
+FREE_GET_PATHS = {p for m, p, _ in FREE_ENDPOINTS if m == "GET"}
+# Paid POST paths (incl. aliases) that answer GET/HEAD probes with the 402 challenge instead of 405.
+PROBE_ROUTE: dict[str, Endpoint] = {}
+for (_m, _p), _e in PRICE_BY_ROUTE.items():
+    if _m == "POST" and _p not in FREE_GET_PATHS:
+        PROBE_ROUTE[_p] = _e
 
 
 # ================================================================ database
@@ -358,6 +375,34 @@ class OptimizeRequest(BaseModel):
     includes: list[str] = Field(default_factory=list, max_length=20)
     attributes: dict[str, str] = Field(default_factory=dict)
     comps: list[Comp] = Field(default_factory=list, max_length=100)
+
+    @field_validator("condition")
+    @classmethod
+    def _cond(cls, v: str) -> str:
+        return normalize_condition(v)
+
+
+class VerifyListingRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=300)
+    description: Optional[str] = Field(None, max_length=10000)
+    price_usd: Optional[float] = Field(None, gt=0, le=10_000_000)
+    market_price_usd: Optional[float] = Field(None, gt=0, le=10_000_000, description="known market/typical sold price; otherwise estimated")
+    category: str = Field("general", max_length=60)
+    brand: Optional[str] = Field(None, max_length=80)
+    condition: str = Field("good", max_length=30)
+    age_months: Optional[float] = Field(None, ge=0, le=1200)
+    original_price_usd: Optional[float] = Field(None, gt=0, le=10_000_000)
+    comps: list[Comp] = Field(default_factory=list, max_length=100)
+    platform: str = Field("general", max_length=40)
+    payment_methods: list[str] = Field(default_factory=list, max_length=20)
+    seller_account_age_days: Optional[float] = Field(None, ge=0, le=100_000)
+    seller_feedback_count: Optional[int] = Field(None, ge=0, le=100_000_000)
+    seller_rating_pct: Optional[float] = Field(None, ge=0, le=100)
+    seller_location: Optional[str] = Field(None, max_length=120)
+    ships_from: Optional[str] = Field(None, max_length=120)
+    photo_count: Optional[int] = Field(None, ge=0, le=1000)
+    uses_stock_photos: bool = False
+    listing_url: Optional[str] = Field(None, max_length=2000)
 
     @field_validator("condition")
     @classmethod
@@ -578,6 +623,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         description="Pay-per-call product valuation, listing, pricing-intelligence and marketplace services for AI agents (x402 / USDC).")
     app.state.settings = st
     app.state.facilitator = HttpFacilitator(st)
+    app.state.internal_token = secrets.token_hex(32)
 
     def custom_openapi():
         """OpenAPI enriched for x402 indexers (x402scan 'Become Discoverable' spec): info.x-guidance, optional
@@ -592,9 +638,11 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             "Pay-per-call e-commerce intelligence for AI agents. POST JSON to a paid endpoint, receive HTTP 402 with x402 payment "
             "requirements (x402 v2: base64 PaymentRequired in the PAYMENT-REQUIRED header, USDC on Base eip155:8453), pay, then retry with the "
             "PAYMENT-SIGNATURE header (legacy x402 v1 X-PAYMENT also accepted). Start with POST /v1/value (product/collectible "
-            "valuation: low/mid/high value, quick-sale and list price, confidence). Other endpoints: /v1/generate-listing, "
+            "valuation: low/mid/high value, quick-sale and list price, confidence) or POST /v1/verify-listing (scam/fraud risk score for a "
+            "listing). Other endpoints: /v1/generate-listing, "
             "/v1/optimize-listing, /v1/competitor-price-check, /v1/quote, /v1/bulk-quote, /v1/marketplace/offers and /v1/marketplace/orders. "
-            "Valuations are heuristic estimates, not appraisals. Catalog: /llms.txt, /pricing, /.well-known/x402.json.")
+            "Valuations are heuristic estimates, not appraisals. Catalog: /llms.txt, /pricing, /.well-known/x402.json. "
+            "MCP clients: the same tools are available at POST /mcp (Streamable HTTP) with x402 payment in params._meta['x402/payment'].")
         contact = os.environ.get("CONTACT_EMAIL", "").strip()
         if contact:
             info["contact"] = {"email": contact}
@@ -621,8 +669,26 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     # ------------------------------------------------------------- gate
     @app.middleware("http")
     async def gate(request: Request, call_next):
+        internal = request.headers.get(mcp_server.INTERNAL_HEADER)
+        if internal and hmac.compare_digest(internal, app.state.internal_token):
+            return await call_next(request)  # in-process MCP tool call: payment and logging handled by mcp_server
+        _m, _p = request.method, request.url.path.rstrip("/") or "/"
+        probe = PROBE_ROUTE.get(_p) if _m in ("GET", "HEAD") else None
+        if probe is not None:
+            start = time.perf_counter()
+            error = (f"Payment required: {probe.name} costs {probe.price_usdc} USDC per call. Send POST {probe.path} with a JSON body; "
+                     "a 402 from POST gives the payment requirements, then retry the POST with the PAYMENT-SIGNATURE header "
+                     "(legacy x402 v1: X-PAYMENT). GET and HEAD only advertise the requirements and never run or charge the service.")
+            response = challenge_response(request, probe, error, legacy_v1=bool(request.headers.get("x-payment")) and not request.headers.get("payment-signature"))
+            response.headers["Allow"] = "POST, GET, HEAD"
+            response.headers["X-Price-USDC"] = probe.price_usdc
+            if _m == "HEAD":
+                response = Response(status_code=402, headers=dict(response.headers), media_type="application/json")
+            await run_in_threadpool(log_usage, st.db_path, probe.path, _m, 402, clean_payer(request.headers.get("x-payer")),
+                                    probe.price_micro, 0, False, False, (time.perf_counter() - start) * 1000, None)
+            return response
         start = time.perf_counter()
-        method, path = request.method, request.url.path.rstrip("/") or "/"
+        method, path = _m, _p
         ep = PRICE_BY_ROUTE.get((method, path))
         quoted = ep.price_micro if ep else 0
         pay = PaymentState()
@@ -755,7 +821,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     @app.get("/", tags=["free"])
     def index(request: Request):
         return {"name": "Bot-to-Bot Commerce API", "version": APP_VERSION, "docs": "/docs", "llms_txt": "/llms.txt", "pricing": "/pricing",
-                "x402": "/.well-known/x402.json", "agent": "/.well-known/agent.json", "demo_mode": request.app.state.settings.demo_mode}
+                "x402": "/.well-known/x402.json", "agent": "/.well-known/agent.json", "mcp": "/mcp", "demo_mode": request.app.state.settings.demo_mode}
 
     def catalog(request: Request) -> dict:
         s: Settings = request.app.state.settings
@@ -764,6 +830,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             "currency": "USDC", "network": s.network, "asset": s.asset, "payTo": s.pay_to, "demo_mode": s.demo_mode,
             "facilitator": s.facilitator_url, "x402Version": 2, "x402Versions": [2, 1], "network_v2": s.network_v2,
             "payment_headers": {"v2": "PAYMENT-SIGNATURE", "v1": "X-PAYMENT"},
+            "mcp": {"url": b + "/mcp", "transport": "streamable-http", "payment_meta_key": "x402/payment", "discovery": b + "/.well-known/mcp.json"},
             "endpoints": [{"method": e.method, "path": e.path, "url": b + e.path, "name": e.name, "description": e.description,
                            "price_usdc": e.price_usdc, "price_atomic": str(e.price_micro), "aliases": list(e.aliases), "example_request": e.example}
                           for e in ENDPOINTS],
@@ -798,7 +865,9 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                               "metadata": {"name": e.name, "price_usdc": e.price_usdc}})
         return {"x402Version": 2, "x402Versions": [2, 1], "name": SERVICE_NAME, "network": s.network_v2, "networkV1": s.network,
                 "asset": s.asset, "payTo": s.pay_to, "facilitator": s.facilitator_url, "demo_mode": s.demo_mode,
-                "payment_headers": {"v2": "PAYMENT-SIGNATURE", "v1": "X-PAYMENT"}, "resources": resources}
+                "payment_headers": {"v2": "PAYMENT-SIGNATURE", "v1": "X-PAYMENT"},
+                "mcp": {"url": b + "/mcp", "transport": "streamable-http", "x402": "params._meta['x402/payment'] (x402 v2 MCP transport)"},
+                "resources": resources}
 
     @app.get("/.well-known/x402", tags=["free"])
     def x402_fanout(request: Request):
@@ -806,6 +875,30 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         b = base_url(request)
         return {"version": 1, "resources": [b + e.path for e in ENDPOINTS],
                 "instructions": "POST JSON to a resource to receive an x402 v2 402 challenge (PAYMENT-REQUIRED header)."}
+
+    @app.get("/.well-known/mcp.json", tags=["free"])
+    def mcp_manifest(request: Request):
+        s: Settings = request.app.state.settings
+        b = base_url(request)
+        name_for = {p: mcp_server.TOOL_MAP[p][0] for p in mcp_server.TOOL_MAP}
+        tools = [{"name": "about", "description": "Free. What this server does and how x402 payment works over MCP.", "free": True},
+                 {"name": "pricing", "description": "Free. Every paid tool with its USDC price.", "free": True}]
+        tools += [{"name": name_for[e.path], "description": e.description, "free": False, "price_usdc": e.price_usdc,
+                   "http_equivalent": f"{e.method} {b}{e.path}"} for e in ENDPOINTS if e.path in name_for]
+        return {
+            "name": "bot-to-bot-commerce", "title": SERVICE_NAME, "version": APP_VERSION,
+            "description": "Pay-per-call e-commerce tools for AI agents: product valuation, listing scam-risk checks, listing generation and "
+                           "optimization, competitor price checks, instant and bulk quotes, and a marketplace ledger. Paid tools use x402 (USDC on Base).",
+            "url": b + "/mcp", "mcp_endpoint": b + "/mcp", "transport": "streamable-http", "transports": ["streamable-http"],
+            "protocolVersions": mcp_server.PROTOCOL_VERSIONS,
+            "server": {"name": "bot-to-bot-commerce", "version": APP_VERSION, "homepage": b, "repository": "https://github.com/DigitalTrucker1776/Commerce-robot",
+                       "endpoints": {"streamable-http": b + "/mcp"}},
+            "authentication": {"type": "x402", "required_for": "paid tools", "x402Version": 2, "network": s.network_v2, "asset": s.asset,
+                               "currency": "USDC", "payTo": s.pay_to,
+                               "how": "An unpaid tools/call returns isError with an x402 v2 PaymentRequired object; retry with the PaymentPayload in params._meta['x402/payment']."},
+            "tools": tools, "documentation": {"llms_txt": b + "/llms.txt", "openapi": b + "/openapi.json", "pricing": b + "/pricing",
+                                               "server_json": "https://github.com/DigitalTrucker1776/Commerce-robot/blob/main/server.json"},
+        }
 
     @app.get("/favicon.ico", include_in_schema=False)
     def favicon():
@@ -823,7 +916,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         return {
             "schema_version": "1.0", "name": "Bot-to-Bot Commerce API", "version": APP_VERSION,
             "description": "Product valuation, listing generation/optimization, competitor price checks, instant and bulk quotes, and a marketplace ledger for AI agents. Pay per call in USDC (x402).",
-            "url": b, "documentation": b + "/docs", "openapi": b + "/openapi.json", "llms_txt": b + "/llms.txt", "pricing": b + "/pricing",
+            "url": b, "mcp": {"url": b + "/mcp", "transport": "streamable-http", "payment": "x402 v2 via params._meta['x402/payment']"},
+            "documentation": b + "/docs", "openapi": b + "/openapi.json", "llms_txt": b + "/llms.txt", "pricing": b + "/pricing",
             "payment": payments, "demo_mode": s.demo_mode,
             "capabilities": [{"id": e.path.strip("/").replace("/", "."), "name": e.name, "description": e.description, "method": e.method,
                               "url": b + e.path, "price_usdc": e.price_usdc, "input_example": e.example} for e in ENDPOINTS],
@@ -844,7 +938,12 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                f"- Demo mode: {'ON - send header X-Demo-Payment: test to simulate payment (no funds move)' if s.demo_mode else 'OFF - real payments verified via facilitator'}",
                "- Optional header X-Payer: <wallet id> lets us attribute usage to you.", "",
                "## Discovery", f"- Pricing JSON/HTML: {b}/pricing", f"- x402 manifest: {b}/.well-known/x402.json",
-               f"- Agent manifest: {b}/.well-known/agent.json", f"- OpenAPI: {b}/openapi.json", f"- Health: {b}/health", "", "## Paid endpoints", ""]
+               f"- Agent manifest: {b}/.well-known/agent.json", f"- OpenAPI: {b}/openapi.json", f"- Health: {b}/health", "",
+               "## MCP server", f"- URL: {b}/mcp (Streamable HTTP, JSON-RPC 2.0; add it as a remote MCP server)",
+               f"- MCP discovery: {b}/.well-known/mcp.json",
+               "- Same tools as the paid endpoints (value_product, verify_listing, instant_quote, generate_listing, optimize_listing, competitor_price_check, bulk_quote, create_marketplace_offer, place_marketplace_order) plus free 'about' and 'pricing'.",
+               "- Payment (x402 MCP transport): an unpaid tools/call returns isError with the x402 v2 PaymentRequired in structuredContent; retry with the PaymentPayload in params._meta['x402/payment']; the receipt is in result._meta['x402/payment-response'].",
+               "", "## Paid endpoints", ""]
         for e in ENDPOINTS:
             out += [f"### {e.method} {e.path} - {e.price_usdc} USDC ({e.price_micro} atomic)", e.description,
                     f"Example: curl -X {e.method} {b}{e.path} -H 'Content-Type: application/json' -H 'X-Payer: <your-wallet>' -d '{json.dumps(e.example)}'", ""]
@@ -901,6 +1000,12 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         with db(request) as c:
             vid = record_valuation(c, "value", req.item_dict(), v)
         return {"valuation_id": vid, "title": req.title, **v}
+
+    @app.post("/v1/verify-listing", tags=["paid"])
+    def verify_listing(req: VerifyListingRequest, request: Request):
+        data = req.model_dump()
+        data["comps"] = [c.model_dump() for c in req.comps]
+        return {"title": req.title, "platform": req.platform, **risk_mod.assess(data)}
 
     @app.post("/v1/generate-listing", tags=["paid"])
     @app.post("/v1/listing", include_in_schema=False)
@@ -1042,6 +1147,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     def get_listing(listing_id: str, request: Request):
         return {"listing_id": listing_id, **json.loads(get_row(request, "listings", listing_id)["payload_json"])}
 
+    mcp_server.mount(app, sys.modules[__name__])
     return app
 
 
